@@ -10,24 +10,26 @@ BUILD_DIR = ROOT / "build" / "release308"
 FLASHER = ROOT / "docs" / "flasher"
 OPTIONAL = ROOT / "docs" / "flasher-optional"
 
-OLD_STAMP = "2026-11-24-307-quick-save"
-NEW_STAMP = "2026-12-01-308-fixes"
-OLD_ASSET_COMMIT = "5d8bd3f23506ada25c4f94ee8fd9c8b9ad12f393"
-OLD_VER = "3.07"
+OLD_STAMP = "2026-12-01-308-flasher-fix"
+NEW_STAMP = "2026-12-01-308-verified"
+OLD_ASSET_COMMIT = "d52a85f57e84d486d1e14902e46c582cb9a2aa6e"
+OLD_VER = "3.08"
 NEW_VER = "3.08"
 DATE = "2026-12-01"
 
 CHANGE_EN = (
-    "Fixed the low-level digital noise floor in Delay and Ping Pong tails so echoes decay cleanly to silence without double-STOP (#125). "
+    "Fixed the low-level digital noise floor in Delay, Ping Pong, HALL, ROOM, and RING MOD so tails decay cleanly to silence without double-STOP (#125). "
     "Restored Sample Wizard playback mode menu on tapping SETTINGS + MACHINES while keeping SETTINGS + MACHINES + SWEEP for the filter selector (#127). "
     "Gated Trig Select (TRACK + PAGE) to Grid Record mode so stock Fill Latch works when Grid Record is off (#128). "
-    "Startup screens and flashers updated to 3.08."
+    "Fixed Sequencer Directions so cycling Track direction preserves Pattern direction. "
+    "Updated Cheddar Butt boot hashes and Machine Optional flasher recipe for 3.08."
 )
 CHANGE_FR = (
-    "Correction du souffle numérique résiduel dans les queues Delay et Ping Pong pour une décroissance propre vers le silence sans double STOP (#125). "
+    "Correction du souffle numérique résiduel dans Delay, Ping Pong, HALL, ROOM et RING MOD pour une décroissance propre vers le silence sans double STOP (#125). "
     "Rétablissement du menu de mode Sample Wizard par appui court SETTINGS + MACHINES tout en conservant SETTINGS + MACHINES + SWEEP pour le filtre (#127). "
     "Trig Select (TRACK + PAGE) limité au mode Grid Record afin de restaurer Fill Latch hors édition de grille (#128). "
-    "Écrans de démarrage et flasheurs mis à jour en 3.08."
+    "Sens du séquenceur : changer le sens d'une piste conserve le sens du pattern. "
+    "Mise à jour de Cheddar Butt et du flasheur Machine Optional pour 3.08."
 )
 
 RELEASE_ENTRY = {
@@ -124,14 +126,28 @@ def main():
     )
 
     md_js = (OPTIONAL / "machinedrum-data.js").read_text(encoding="utf-8")
-    assert old_opt_full_sha in md_js
-    md_js = md_js.replace(old_opt_full_sha, manifest["optional_full"]["syxSha256"])
-    md_js = md_js.replace(f'"release":"{OLD_VER}"', f'"release":"{NEW_VER}"')
-    (OPTIONAL / "machinedrum-data.js").write_text(md_js, encoding="utf-8")
+    md_obj = json.loads(md_js[len("window.MCOptionalMDData="):].rstrip().rstrip(";"))
+    md_obj["source_sha256"] = manifest["optional_full"]["syxSha256"]
+    md_obj["release"] = NEW_VER
+    md_obj["title"] = manifest["optional_full"]["startup_title"]
+    (OPTIONAL / "machinedrum-data.js").write_text(
+        "window.MCOptionalMDData=" + json.dumps(md_obj, separators=(",", ":")) + ";\n",
+        encoding="utf-8", newline="\n",
+    )
+
+    rec_js = (OPTIONAL / "recipe.js").read_text(encoding="utf-8")
+    rec_obj = json.loads(rec_js[len("window.MCOptionalRecipe="):].rstrip().rstrip(";"))
+    rec_obj["source_sha256"] = manifest["optional_full"]["syxSha256"]
+    rec_obj["lite_sha256"] = manifest["optional_lite"]["syxSha256"]
+    rec_obj["release"] = NEW_VER
+    (OPTIONAL / "recipe.js").write_text(
+        "window.MCOptionalRecipe=" + json.dumps(rec_obj, separators=(",", ":")) + ";\n",
+        encoding="utf-8", newline="\n",
+    )
 
     opt_ui = (OPTIONAL / "optional-ui.js").read_text(encoding="utf-8")
     opt_ui = opt_ui.replace(OLD_ASSET_COMMIT, args.asset_commit).replace(OLD_STAMP, NEW_STAMP)
-    (OPTIONAL / "optional-ui.js").write_text(opt_ui, encoding="utf-8")
+    (OPTIONAL / "optional-ui.js").write_text(opt_ui, encoding="utf-8", newline="\n")
 
     # 6. Prepend 3.08 to release.js files
     for rel_path in [

@@ -3,7 +3,7 @@ const fs=require('node:fs'),path=require('node:path'),assert=require('node:asser
 const root=path.resolve(__dirname,'..'),site=path.join(root,'docs/flasher'),b=require(path.join(site,'builder.js')),f=require(path.join(site,'flasher.js'));
 const hash=x=>crypto.createHash('sha256').update(x).digest('hex'),meta=JSON.parse(fs.readFileSync(path.join(site,'BUILD.json')));
 assert.equal(meta.release,'3.08');assert.deepEqual(Object.keys(meta.editions),['full','lite']);
-const pinned={"full": "20308e8f37846825572150aefec543a44188a67c1be7c2a740f8943fbd1f172f", "lite": "d68157b53b06b711f3664317243b33c5f994d00ad96a0461d2a1e88eb2a4107f"};
+const pinned={"full": "6786ab1d8e7b1783287101c824e9da1f4ac54d4a7597afd2b08697367078a165", "lite": "639b5e79f45ee5867ec055d72e846cff04677021f0b2d22278c33a1206a6ab82"};
 for(const [id,m] of Object.entries(meta.editions)){
  const raw=fs.readFileSync(path.join(site,m.file));assert.equal(hash(raw),pinned[id]);assert.equal(hash(raw),m.syxSha256);assert(f.verify(raw).count>0);
  const pkg=b.parseContainer(b.unwrap(raw).stream),s=pkg.sections.find(x=>x.id===3),main=b.aplibDepack(pkg.blob.subarray(s.off,s.off+s.size),{bootLayout:true}).data;

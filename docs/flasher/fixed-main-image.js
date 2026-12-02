@@ -1,4 +1,4 @@
-/* 2026-12-01-308-flasher-fix : images verifiees par edition, caches et sources independants. */
+/* 2026-12-01-308-verified : images verifiees par edition, caches et sources independants. */
 (()=>{
  "use strict";
  const catalogue={
@@ -6,9 +6,9 @@
     "id": "full",
     "productName": "Supermodel",
     "release": "3.08",
-    "file": "Supermodel_Full_3.08_20308e8f3784.syx",
-    "syxSha256": "20308e8f37846825572150aefec543a44188a67c1be7c2a740f8943fbd1f172f",
-    "mainOsSha": "516d1a3bf588d96bea3fc1d5cefa28dda415bc5a5b6249f57bf6bf6f7ee4e458",
+    "file": "Supermodel_Full_3.08_6786ab1d8e7b.syx",
+    "syxSha256": "6786ab1d8e7b1783287101c824e9da1f4ac54d4a7597afd2b08697367078a165",
+    "mainOsSha": "41ab6add19428f01de126718e676fa34f8e77981b43aa1a21db65e73516e0335",
     "requiresSyntakt": true,
     "source_build": 215,
     "new_clear_filter_defaults": true,
@@ -124,9 +124,9 @@
     "id": "lite",
     "productName": "Supermodel Lite",
     "release": "3.08",
-    "file": "Supermodel_Lite_3.08_d68157b53b06.syx",
-    "syxSha256": "d68157b53b06b711f3664317243b33c5f994d00ad96a0461d2a1e88eb2a4107f",
-    "mainOsSha": "d0f1533cdeba87a848e284cab663ed218c24a11fcb5a4fc9c8cb26ac28132195",
+    "file": "Supermodel_Lite_3.08_639b5e79f45e.syx",
+    "syxSha256": "639b5e79f45ee5867ec055d72e846cff04677021f0b2d22278c33a1206a6ab82",
+    "mainOsSha": "134fc03433454cf2cb3a95ddf0d094f26f4c242e1dcd06a0445a35c0309ea176",
     "requiresSyntakt": false,
     "source_build": 216,
     "new_clear_filter_defaults": true,
@@ -238,7 +238,7 @@
  const pending=new Map();
  async function load(meta){
   const sources=[new URL(meta.file,window.location.href).href,
-   "https://raw.githubusercontent.com/AveyCole/Supermodel/d52a85f57e84d486d1e14902e46c582cb9a2aa6e/docs/flasher/"+meta.file];
+   "https://raw.githubusercontent.com/AveyCole/Supermodel/1de17611d048ce9d1f2201ddec1bc0edfa89600a/docs/flasher/"+meta.file];
   let failure;
   for(const url of sources)try{
    const response=await fetch(url,{cache:"no-store"});

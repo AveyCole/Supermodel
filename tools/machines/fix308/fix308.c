@@ -169,6 +169,9 @@ void fix_eco_delay(s32 *out, const s32 *in, const s16 *params, u32 mode) {
 
 static u32 wiz_pending;
 static u32 wiz_filter_used;
+static u32 wiz_passing;
+static u32 wiz_pass_ptr;
+static u32 wiz_pass_ts;
 
 u32 fix_fc_turn(const u32 *e) {
     u32 r = FC_TURN_ORIG(e);
@@ -178,6 +181,12 @@ u32 fix_fc_turn(const u32 *e) {
 
 u32 fix_fc_key(u32 *e) {
     if (e && e[0] == 0x400fc20c) {
+        if (wiz_passing) {
+            if ((u32)e == wiz_pass_ptr && e[2] == wiz_pass_ts) {
+                return 0;
+            }
+            wiz_passing = 0;
+        }
         u32 code = e[3], flags = e[4];
         if (wiz_pending) {
             if (code == 5 && !(flags & 1)) {
@@ -188,7 +197,11 @@ u32 fix_fc_key(u32 *e) {
                 FC_OWNED = 0;
                 if (!used && OS_HELD(13)) {
                     /* Tap without turning SWEEP: deliver fresh MACHINES press
-                     * while SETTINGS is held so Model-TG opens playback mode menu. */
+                     * while SETTINGS is held, and let repeated getCode(e) calls
+                     * on this same KeyEvent pass through to Sample Wizard. */
+                    wiz_passing = 1;
+                    wiz_pass_ptr = (u32)e;
+                    wiz_pass_ts = e[2];
                     e[3] = 5;
                     e[4] = 1;
                     return 0;
@@ -219,4 +232,49 @@ u32 fix_ts_enter_gate(u32 key) {
     u32 grid = ((u32 (*)(u32))0x4006b978)(state) & 255u;
     u32 live = ((u32 (*)(u32))0x4006bb18)(state) & 255u;
     return grid && !live;
+}
+
+/* ---- Reverb noise floor: sub-LSB (< -96 dBFS) input gate for HALL, ROOM, RING MOD ---- */
+#define ORIG_HALL ((void (*)(s32 *, const s32 *, const s16 *))0x46832966)
+#define ORIG_ROOM ((void (*)(s32 *, const s32 *, const s16 *))0x468069fa)
+#define ORIG_RING ((void (*)(s32 *, const s32 *))0x468308ee)
+
+static void sanitize_in(s32 *dst, const s32 *src) {
+    for (u32 i = 0; i < 64; i++) {
+        s32 x = src[i];
+        dst[i] = (x > -0x10000 && x < 0x10000) ? 0 : x;
+    }
+}
+
+void fix_hall_wrap(s32 *out, const s32 *in, const s16 *params) {
+    s32 clean[64];
+    sanitize_in(clean, in);
+    ORIG_HALL(out, clean, params);
+}
+
+void fix_room_wrap(s32 *out, const s32 *in, const s16 *params) {
+    s32 clean[64];
+    sanitize_in(clean, in);
+    ORIG_ROOM(out, clean, params);
+}
+
+void fix_ring_wrap(s32 *out, const s32 *in) {
+    s32 clean[64];
+    sanitize_in(clean, in);
+    ORIG_RING(out, clean);
+}
+
+/* ---- Sequencer Directions: cycling Track direction preserves Pattern direction ---- */
+typedef unsigned char u8;
+u32 fix_cycle_direction(u32 track_mode, u32 lane) {
+    volatile u8 *track_dirs = (volatile u8 *)0x469387ae;
+    volatile u8 *pat_req    = (volatile u8 *)0x469387ad;
+    u32 mode = track_mode ? track_dirs[lane] : (*pat_req & 3u);
+    if (++mode == 3) mode = 0;
+    if (track_mode) {
+        track_dirs[lane] = (u8)mode;
+    } else {
+        *pat_req = (u8)((lane << 2) | mode);
+    }
+    return mode;
 }

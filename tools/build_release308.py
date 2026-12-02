@@ -221,6 +221,17 @@ def build_edition(key, lite, in_name, out_prefix, out_root, cross, ext):
     # Patch #128: Trig Select TSK enter TRACK check -> Grid Record gate
     patch_span_bytes(records, 0x4692403C, jsr(0x4007FAF4), jsr(out_syms["fix_ts_enter_gate"]))
 
+    # Patch HALL, ROOM, RING MOD trampolines for sub-LSB noise-floor gate
+    patch_span_bytes(records, 0x46701094, jmp(0x46832966), jmp(out_syms["fix_hall_wrap"]))
+    patch_span_bytes(records, 0x467010C2, jmp(0x46832966), jmp(out_syms["fix_hall_wrap"]))
+    patch_span_bytes(records, 0x46701058, jmp(0x468069FA), jmp(out_syms["fix_room_wrap"]))
+    patch_span_bytes(records, 0x46701086, jmp(0x468069FA), jmp(out_syms["fix_room_wrap"]))
+    patch_span_bytes(records, 0x467010D0, jmp(0x468308EE), jmp(out_syms["fix_ring_wrap"]))
+    patch_span_bytes(records, 0x467010FE, jmp(0x468308EE), jmp(out_syms["fix_ring_wrap"]))
+
+    # Patch Sequencer Directions midi12_cycle_direction
+    patch_span_bytes(records, 0x46938032, bytes.fromhex("2f02226f0008"), jmp(out_syms["fix_cycle_direction"]))
+
     # Append fix308 payload span (aligned to 4 bytes)
     records.append((ORIGIN, len(blob), bytearray(blob)))
 

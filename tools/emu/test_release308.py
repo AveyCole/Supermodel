@@ -126,8 +126,10 @@ def test_127_wizard_shortcut(spans, syms):
         struct.pack_into(">H", buf, 18, mid << 8)
         uc.mem_write(PARAM_BUF, bytes(buf))
 
+    ev_ts = [1000]
     def call_key(code, flags):
-        uc.mem_write(EV, struct.pack(">6I", 0x400FC20C, 0, 0, code, flags, 0))
+        ev_ts[0] += 100
+        uc.mem_write(EV, struct.pack(">6I", 0x400FC20C, 0, ev_ts[0], code, flags, 0))
         sp = STACK - 8
         uc.mem_write(sp, struct.pack(">II", RET_PC, EV))
         uc.reg_write(UC_M68K_REG_A7, sp)
@@ -152,6 +154,12 @@ def test_127_wizard_shortcut(spans, syms):
     set_held(13)  # MACHINES released, SETTINGS still held
     r2, c2, f2 = call_key(5, 0)
     assert r2 == 0 and c2 == 5 and f2 == 1, f"Wizard tap release should emit press (0,5,1), got {(r2,c2,f2)}"
+    # Repeated getCode(e) calls on the SAME KeyEvent must NOT re-swallow!
+    sp = STACK - 8
+    uc.mem_write(sp, struct.pack(">II", RET_PC, EV))
+    uc.reg_write(UC_M68K_REG_A7, sp)
+    uc.emu_start(syms["fix_fc_key"], RET_PC, count=50000)
+    assert uc.reg_read(UC_M68K_REG_D0) == 0, "Repeated getCode(e) re-swallowed emitted press!"
 
     # Case B: Sample Wizard (machine 6), HOLD SETTINGS + MACHINES + turn SWEEP
     uc.mem_write(0x468D8030, struct.pack(">I", 0))
