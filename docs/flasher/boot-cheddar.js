@@ -4,8 +4,10 @@
 const B = typeof module === "object" ? require("./builder.js") : window.MCBuilder;
 const base = 0x40000400, task = 0x40053a6c, end = 0x40053e74;
 const titles = new Set([
-  "6669c780244b0f21256a418dcf8871b83ee8b9e9b84deb3a26aa2835d044c97a", // Full
-  "63298fa8a09a2c22bf536f7beddc7731ef11afd8805625dc36f3d5b6886f9733", // Lite
+  "6669c780244b0f21256a418dcf8871b83ee8b9e9b84deb3a26aa2835d044c97a", // Full 3.06
+  "63298fa8a09a2c22bf536f7beddc7731ef11afd8805625dc36f3d5b6886f9733", // Lite 3.06
+  "66f89ba08c9bf97b652121ada08f67d07e2969e7e15adfcc3ebf83024d0c082b", // Full 3.08
+  "305fe5ab9cbc79720e878c668058c4a5efe60ac9a73432711ebf7589c3cd074f", // Lite 3.08
 ]);
 const sha = bytes => B.hex(B.sha256(bytes));
 

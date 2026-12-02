@@ -1,4 +1,4 @@
-/* 2026-12-01-308-fixes : images verifiees par edition, caches et sources independants. */
+/* 2026-12-01-308-flasher-fix : images verifiees par edition, caches et sources independants. */
 (()=>{
  "use strict";
  const catalogue={

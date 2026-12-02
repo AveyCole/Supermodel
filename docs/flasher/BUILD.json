@@ -1,5 +1,5 @@
 {
-  "stamp": "2026-12-01-308-fixes",
+  "stamp": "2026-12-01-308-flasher-fix",
   "scope": "main",
   "profile": "Exact full-feature image, per-track filter, MIDI machine; on-device USB 2ch/6ch switch (2ch enabled)",
   "fixed_image": "Supermodel_Full_3.08_20308e8f3784.syx",
