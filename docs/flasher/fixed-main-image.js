@@ -1,14 +1,14 @@
-/* 2026-11-24-307-quick-save : images verifiees par edition, caches et sources independants. */
+/* 2026-12-01-308-fixes : images verifiees par edition, caches et sources independants. */
 (()=>{
  "use strict";
  const catalogue={
   "full": {
     "id": "full",
     "productName": "Supermodel",
-    "release": "3.07",
-    "file": "Supermodel_Full_3.07_a55aa1349299.syx",
-    "syxSha256": "a55aa1349299c16a8c68c520dab9be803d07bea7ea2a68b445ff6cb4a2b09473",
-    "mainOsSha": "79585baf6c7174d29acfb81727cdb6fb22ba7eb9694ca1b9ff616761edb11881",
+    "release": "3.08",
+    "file": "Supermodel_Full_3.08_20308e8f3784.syx",
+    "syxSha256": "20308e8f37846825572150aefec543a44188a67c1be7c2a740f8943fbd1f172f",
+    "mainOsSha": "516d1a3bf588d96bea3fc1d5cefa28dda415bc5a5b6249f57bf6bf6f7ee4e458",
     "requiresSyntakt": true,
     "source_build": 215,
     "new_clear_filter_defaults": true,
@@ -19,11 +19,11 @@
     "inactive_fx_zero_bypass": true,
     "startup_title": {
       "name": "Supermodel",
-      "version": "3.07",
-      "edition": "3.07",
+      "version": "3.08",
+      "edition": "3.08",
       "code": 1074084460,
       "code_bytes": 794,
-      "sha256": "9044ddbbf00c74e0dde34edf35b21c2629f8aead39ddf7dff8be420696f48d16",
+      "sha256": "f16e86ca46d800871ca112c8dc57ed478c7d6f58c93a129d5ba4f4ec137e4316",
       "native_os_protocol_version_unchanged": true,
       "hardware_tested": false
     },
@@ -105,7 +105,7 @@
     "track_swap_levels_16bit": true,
     "track_swap_context_guard": true,
     "fx_live_pattern_switch_fixed": true,
-    "build_revision": "quick-save-retrig",
+    "build_revision": "308-fixes",
     "telephone_delay_removed": true,
     "wizard_pan_hold_func": true,
     "wizard_numeric_level_and_pan": true,
@@ -115,15 +115,18 @@
     "master_scramble": true,
     "control_all_per_pattern": true,
     "wizard_shared_filter": true,
-    "dual_intro": true
+    "dual_intro": true,
+    "delay_tail_noise_fixed": true,
+    "wizard_mode_tap_restored": true,
+    "trig_select_grid_only": true
   },
   "lite": {
     "id": "lite",
     "productName": "Supermodel Lite",
-    "release": "3.07",
-    "file": "Supermodel_Lite_3.07_64b57d5a9f44.syx",
-    "syxSha256": "64b57d5a9f443765e45e5a83695f815c50c3adf2318d1741c40c794e4ba795a2",
-    "mainOsSha": "4e4aa5f70b5f7a21b3ab25deabf698b2e578dc6c6de6ca10fe1cc5d97663d16f",
+    "release": "3.08",
+    "file": "Supermodel_Lite_3.08_d68157b53b06.syx",
+    "syxSha256": "d68157b53b06b711f3664317243b33c5f994d00ad96a0461d2a1e88eb2a4107f",
+    "mainOsSha": "d0f1533cdeba87a848e284cab663ed218c24a11fcb5a4fc9c8cb26ac28132195",
     "requiresSyntakt": false,
     "source_build": 216,
     "new_clear_filter_defaults": true,
@@ -134,11 +137,11 @@
     "inactive_fx_zero_bypass": true,
     "startup_title": {
       "name": "Supermodel Lite",
-      "version": "3.07",
-      "edition": "LITE 3.07",
+      "version": "3.08",
+      "edition": "LITE 3.08",
       "code": 1074084460,
       "code_bytes": 856,
-      "sha256": "6ef1c8702baa3808d67d3cc992a5678f1d75d40a303bc7267a902c3ddadf2390",
+      "sha256": "4a6e46c9b5268802ef1a548784066f4131565b25b387441b505b59b9cd82c085",
       "native_os_protocol_version_unchanged": true,
       "hardware_tested": false
     },
@@ -214,7 +217,7 @@
     "track_swap_levels_16bit": true,
     "track_swap_context_guard": true,
     "fx_live_pattern_switch_fixed": true,
-    "build_revision": "quick-save-retrig",
+    "build_revision": "308-fixes",
     "telephone_delay_removed": true,
     "wizard_pan_hold_func": true,
     "wizard_numeric_level_and_pan": true,
@@ -224,7 +227,10 @@
     "master_scramble": true,
     "control_all_per_pattern": true,
     "wizard_shared_filter": true,
-    "dual_intro": true
+    "dual_intro": true,
+    "delay_tail_noise_fixed": true,
+    "wizard_mode_tap_restored": true,
+    "trig_select_grid_only": true
   }
 };
  for(const meta of Object.values(catalogue))Object.freeze(meta);
@@ -232,7 +238,7 @@
  const pending=new Map();
  async function load(meta){
   const sources=[new URL(meta.file,window.location.href).href,
-   "https://raw.githubusercontent.com/AveyCole/Supermodel/5d8bd3f23506ada25c4f94ee8fd9c8b9ad12f393/docs/flasher/"+meta.file];
+   "https://raw.githubusercontent.com/AveyCole/Supermodel/d52a85f57e84d486d1e14902e46c582cb9a2aa6e/docs/flasher/"+meta.file];
   let failure;
   for(const url of sources)try{
    const response=await fetch(url,{cache:"no-store"});
