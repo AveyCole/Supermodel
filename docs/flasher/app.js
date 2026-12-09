@@ -3232,7 +3232,7 @@ function prepareFirmware() {
     const meta = window.MCFirmwareImages ? window.MCFirmwareImages[edition] : window.MCFixedMainImageMeta;
     if (meta.requiresSyntakt !== false && !st.syntakt) { st.fw = null; st.fwError = "needs_syntakt"; return; }
     const release = meta.release || window.MC_RELEASES[0].version;
-    const cheddar = release === "3.06" && $("boot-animation")?.checked;
+    const cheddar = ["3.06", "3.08"].includes(release) && $("boot-animation")?.checked;
     const fixedKey = `fixed-main:${edition}:${release}:${meta.syxSha256}:${os.sha}:${st.syntakt ? st.syntakt.version : "none"}:${cheddar ? "cheddar" : "title"}`;
     const makeFixed = () => (window.MCFirmwareImageLoad ? window.MCFirmwareImageLoad(edition) : window.MCFixedMainImageLoad ? window.MCFixedMainImageLoad() : window.MCFixedMainImageReady).then((source) => {
       const raw = source.slice();
