@@ -2,6 +2,8 @@
 
 # Modded Cycles
 
+[Support on Ko-fi](https://ko-fi.com/aveycole) | [Buy Me a Coffee](https://buymeacoffee.com/aveycole)
+
 **Custom firmware mods for the Elektron Model:Cycles, installed from your browser in about 30 seconds.**
 
 6-channel USB audio · Syntakt engines · Sample Wizard · ACID and MACRO machines · extra LFOs · sequence generator · arpeggiator · up to 546 BPM · and more
@@ -206,3 +208,12 @@ Release 2.61 adds durchgemacht/model27 POTS delay (MIT) to Full, Lite and Machin
 Bug reports: use the [report form](https://github.com/AveyCole/Supermodel/issues/new?template=bug-report.yml) and follow submissions in the [shared inbox](https://github.com/AveyCole/Supermodel/issues). New reports are assigned to AveyCole for GitHub notifications; email delivery follows the account notification settings.
 
 Current 3.06 documentation: [feature and shortcut guide](docs/flasher/shortcut-guide.html), [shortcut PDF](docs/flasher/shortcut-guide.pdf), and [printable user manual](docs/flasher/user-manual.pdf). Song mode, Direct Pattern Jump, trig selection, per-track ACID glide/legato, arp envelope retriggering and Wizard lock priority are covered.
+
+## Support
+<p align="center">
+  <img src="assets/cheddar-butt.jpg" width="260" alt="Gray and white cat yawning among dry oak leaves"><br>
+  <em>Cheddar Butt</em>
+</p>
+<p align="center">
+  <a href="https://ko-fi.com/aveycole">Support on Ko-fi</a> | <a href="https://buymeacoffee.com/aveycole">Buy Me a Coffee</a>
+</p>
