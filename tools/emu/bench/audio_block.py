@@ -50,6 +50,7 @@ mixeur/FX (MIXFX) remis a l'origine. Controle du banc : sur l'OS d'origine, l'et
 Instructions Unicorn, pas des cycles ColdFire ni un pourcentage du budget de 90112 ticks : README.md.
 """
 import argparse
+import array
 import json
 import pathlib
 import struct
@@ -67,6 +68,7 @@ import voice_parity as VP                   # noqa: E402
 import mcengine as E                        # noqa: E402
 import cache as K                           # noqa: E402
 import edma                                 # noqa: E402
+import reloc                                # noqa: E402
 from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE, UC_MEM_WRITE  # noqa: E402
 from unicorn import m68k_const as C         # noqa: E402
 
@@ -130,6 +132,7 @@ class Staged(P.Booted):
         # Le mixeur attend la fin du DMA (0x4005697e) : l'eDMA emule copie tout au START et le CSR se relit a 0.
         self.dma = edma.EDMA(self.uc)
         self.cache = None
+        self.keep = [] if cache and cache.get("keep") else None   # traces gardees pour --sram-model (rejeu)
         if cache:
             regs = {"ACR0": 0, "ACR1": 0, "ACR2": 0, "ACR3": 0}   # le bootloader efface ACR0/ACR1 (section 2, 0x4d2)
             for pc, code, value in self.boot_movec:
@@ -237,6 +240,8 @@ class Staged(P.Booted):
             self.stage = None
             trace, self.trace = self.trace, None
         self.cache_rows = None
+        if self.keep is not None:
+            self.keep.append((self.cache_tag, array.array("q", trace)))
         if self.cache:
             steady = self.cache_tag == "steady"
             self.cache_rows = {b: m.run(trace, len(STAGES), self.misses[b] if steady else None)
@@ -630,10 +635,195 @@ def delay_check(a, stock_path, image_path):
     return dict(what=spec["what"], blocks=blocks, **info)
 
 
+# --- relocalisation modelisee en SRAM (--sram-model) ---
+VOICE_AREA = (0x42300000, 0x42310000)        # structures des voix (0x42308828 + 0x31c * voix) et voisines
+
+
+def parse_sram_model(text):
+    """'greedy' et/ou 'nom=debut-fin[:code|data],...' separes par ';' -> (greedy ?, [(nom, dict(code, data))])."""
+    greedy, sets = False, []
+    for part in filter(None, (x.strip() for x in text.split(";"))):
+        if part == "greedy":
+            greedy = True
+            continue
+        name, _, body = part.partition("=")
+        rl = dict(code=[], data=[])
+        for item in filter(None, body.split(",")):
+            rng, _, kind = item.partition(":")
+            lo, hi = (int(x, 16) for x in rng.split("-"))
+            rl[kind or "code"].append((lo, hi))
+        sets.append((name, rl))
+    return greedy, sets
+
+
+def greedy_sets(b, n_steady, budget):
+    """Ensembles cumulatifs, par defauts evites par octet (defauts de regime, borne warm, de l'image elle-meme).
+    Code : top 1, 2, 4, 8, tous (pires plages par fonction de cache.code_ranges) et le meilleur sous le budget ;
+    donnees : structures des voix, tables chaudes, tout ; et deux combinaisons."""
+    rn = lambda addr: region_name(b, addr)
+    misses = {(k, ln, STAGES[st]): n for (k, ln, st), n in b.misses["warm"].items()}
+    code = K.code_ranges(misses, b.entries, n_steady, rn, top=10)
+    data = K.data_ranges(misses, n_steady, rn, top=6)
+    for r in code + data:
+        r["lohi"] = (int(r["range"][0], 16), int(r["range"][1], 16))
+        r["per_byte"] = r["misses_per_block"] / max(1, r["bytes"])
+    code.sort(key=lambda r: -r["per_byte"])
+    sets = []
+    for n in sorted({n for n in (1, 2, 4, 8, len(code)) if n <= len(code)}):
+        sets.append((f"code{n}", dict(code=[r["lohi"] for r in code[:n]], data=[]), code[:n], []))
+    if budget:                                 # premier trou qui convient, plages arrondies a 16 o
+        room, fit = list(budget), []
+        for r in code:
+            need = -(-r["bytes"] // 16) * 16
+            k = next((k for k, left in enumerate(room) if left >= need), None)
+            if k is not None:
+                room[k] -= need
+                fit.append(r)
+        if fit:
+            tag = "+".join(str(x) for x in budget)
+            sets.append((f"code-budget{tag}", dict(code=[r["lohi"] for r in fit], data=[]), fit, []))
+    voices = [r for r in data if VOICE_AREA[0] <= r["lohi"][0] < VOICE_AREA[1]]
+    tables = [r for r in data if r not in voices]
+    tables.sort(key=lambda r: -r["per_byte"])
+    if voices:                                 # structures entieres : de la premiere a la derniere plage chaude
+        env = (min(r["lohi"][0] for r in voices), max(r["lohi"][1] for r in voices))
+        sets.append(("data-voix", dict(code=[], data=[env]), [], voices))
+    if tables:
+        sets.append(("data-tables", dict(code=[], data=[r["lohi"] for r in tables]), [], tables))
+    if data:
+        sets.append(("data-tout", dict(code=[], data=[r["lohi"] for r in data] + ([env] if voices else [])), [], data))
+    if len(code) >= 4 and tables:
+        sets.append(("code4+data-tables", dict(code=[r["lohi"] for r in code[:4]], data=[r["lohi"] for r in tables]),
+                     code[:4], tables))
+    sets.append(("code-tout+data-tout", dict(code=[r["lohi"] for r in code],
+                                             data=[r["lohi"] for r in data] + ([env] if voices else [])),
+                 code, data))
+    return code, data, sets
+
+
+def replay(b, rl, a):
+    """Rejoue les traces gardees (chauffe comprise, dans l'ordre) dans un modele warm neuf avec la relocalisation rl.
+    Rend par bloc : compteurs par etape et lignes de code DDR en cache distinctes."""
+    m = K.Model(b.cache_cfg, "warm", a.cache["policy"], a.cache["perturb"], rl)
+    icls, ireloc = b.cache_cfg.i_class, m.ireloc
+    out = []
+    for tag, trace in b.keep:
+        rows = m.run(trace, len(STAGES))
+        lines = {ev >> 5 for ev in trace if ev & 3 == K.KIND_I}
+        ddr = sum(1 for ln in lines if icls[ln >> 20] == "cb" and ln not in ireloc)
+        out.append((tag, rows, ddr))
+    return out
+
+
+def replay_summary(rep, rows, trigs, blocks, penalties):
+    """Moyennes en regime et au trig par etape (comme cache_summary, borne warm seule)."""
+    measured = [(t, r, d) for t, r, d in rep if t in ("steady", "trig", "other")]
+    assert len(measured) == blocks, (len(measured), blocks)
+    steady = steady_blocks(trigs, blocks)
+    out = {}
+    for si, s in enumerate(STAGES + ("all",)):
+        d = {}
+        for when, ks in (("trig", trigs), ("steady", steady)):
+            def val(k, c):
+                st = measured[k][1]
+                return sum(x[c] for x in st) if s == "all" else st[si][c]
+            mm = {c: round(float(np.mean([val(k, c) for k in ks])), 1) for c in K.COUNTERS}
+            n = float(np.mean([rows[k][s]["n"] for k in ks]))
+            mm["d_miss"] = round(mm["d_read_miss"] + mm["d_write_miss"], 1)
+            mm["estimate"] = {str(pn): round(K.estimate(n, mm, pn)) for pn in penalties}
+            if s == "all":
+                mm["ddr_code_lines"] = round(float(np.mean([measured[k][2] for k in ks])), 1)
+            d[when] = mm
+        out[s] = d
+    return out
+
+
+_RELOC_INDEX = {}
+
+
+def reloc_index(b):
+    if b.label not in _RELOC_INDEX:
+        regions = [(P.BASE, bytes(b.uc.mem_read(P.BASE, len(b.image))))]
+        if b.layout:
+            regions.append((0x466f0000, bytes(b.uc.mem_read(0x466f0000, 0x46a00000 - 0x466f0000))))
+        _RELOC_INDEX[b.label] = reloc.Index(regions)
+    return _RELOC_INDEX[b.label]
+
+
+def sram_model(name, a, ib, i_rows, trigs, blocks, sc, ic):
+    """Variantes de relocalisation sur les traces de l'image : defauts et cout estime contre la 3.08 et le stock."""
+    n_steady = len(steady_blocks(trigs, blocks))
+    greedy, explicit = parse_sram_model(a.sram_model)
+    base = replay_summary(replay(ib, None, a), i_rows, trigs, blocks, a.penalties)
+    same = all(base[s][w][c] == ic["warm"][s][w][c] for s in STAGES + ("all",) for w in ("steady", "trig")
+               for c in ("i_miss", "d_miss", "d_wb"))
+    check(same, f"{name} : rejeu des traces sans relocalisation = modele warm du bloc (I {base['all']['steady']['i_miss']}"
+                f", D {base['all']['steady']['d_miss']})")
+    sets = [(n, rl, [], []) for n, rl in explicit]
+    cand = None
+    if greedy:
+        code, data, gsets = greedy_sets(ib, n_steady, a.sram_budget)
+        sets = gsets + sets
+        idx = reloc_index(ib)
+        cand = dict(code=[], data=[dict(range=r["range"], bytes=r["bytes"], misses_per_block=r["misses_per_block"],
+                                         per_byte=round(r["per_byte"], 4), region=r["region"],
+                                         stages=r["stages"]) for r in data])
+        for r in code:
+            st = idx.analyse(*r["lohi"])
+            diff, fix, ins = reloc.difficulty(st)
+            cand["code"].append(dict(range=r["range"], bytes=r["bytes"], entry=r["entry"],
+                                     misses_per_block=r["misses_per_block"], per_byte=round(r["per_byte"], 4),
+                                     region=r["region"], stages=r["stages"], relocation=st, difficulty=diff,
+                                     sites_to_fix=fix, incoming=ins))
+    stock_all = sc["warm"]["all"]["steady"]
+    out = dict(baseline=base["all"], candidates=cand, sets={})
+    b_all = base["all"]["steady"]
+    print(f"  relocalisation modelisee en SRAM ({name}, 3.08, borne warm, regime) : I-defauts, D-defauts, "
+          f"reecritures, lignes de code DDR, cout estime P=" + "/".join(map(str, a.penalties))
+          + " (contre 3.08 ; contre stock)", flush=True)
+    print(f"    {'3.08 actuelle':24s} {0:6d} o code {0:6d} o donnees | I {b_all['i_miss']:6.0f} D {b_all['d_miss']:5.0f}"
+          f" wb {b_all['d_wb']:4.0f} lignes {b_all['ddr_code_lines']:6.0f} | "
+          + " ".join(f"{b_all['estimate'][str(pn)]:6d} ({pct(b_all['estimate'][str(pn)], stock_all['estimate'][str(pn)])})"
+                     for pn in a.penalties), flush=True)
+    for sname, rl, crs, drs in sets:
+        code_b = sum(h - l for l, h in K.merge_ranges(rl["code"]))
+        data_b = sum(h - l for l, h in K.merge_ranges(rl["data"]))
+        r = replay_summary(replay(ib, rl, a), i_rows, trigs, blocks, a.penalties)
+        al = r["all"]["steady"]
+        saved = b_all["i_miss"] - al["i_miss"]
+        own = sum(x["misses_per_block"] for x in crs)
+        row = dict(code=[[hex(l), hex(h)] for l, h in rl["code"]], data=[[hex(l), hex(h)] for l, h in rl["data"]],
+                   code_bytes=code_b, data_bytes=data_b, steady=al, trig=r["all"]["trig"],
+                   stages={s: dict(i_miss=r[s]["steady"]["i_miss"], d_miss=r[s]["steady"]["d_miss"])
+                           for s in STAGES},
+                   i_miss_saved=round(saved, 1), own_baseline_misses_of_ranges=round(own, 1),
+                   d_miss_saved=round(b_all["d_miss"] - al["d_miss"], 1),
+                   vs_image={str(pn): pct(al["estimate"][str(pn)], b_all["estimate"][str(pn)]) for pn in a.penalties},
+                   vs_stock={str(pn): pct(al["estimate"][str(pn)], stock_all["estimate"][str(pn)])
+                             for pn in a.penalties})
+        out["sets"][sname] = row
+        print(f"    {sname:24s} {code_b:6d} o code {data_b:6d} o donnees | I {al['i_miss']:6.0f} D {al['d_miss']:5.0f}"
+              f" wb {al['d_wb']:4.0f} lignes {al['ddr_code_lines']:6.0f} | "
+              + " ".join(f"{al['estimate'][str(pn)]:6d} ({row['vs_image'][str(pn)]} ; {row['vs_stock'][str(pn)]})"
+                         for pn in a.penalties)
+              + (f" | I evites {saved:.0f} pour {own:.0f} propres" if crs else ""), flush=True)
+    if cand:
+        print("    candidats code (defauts/octet, difficulte : sites a reecrire, entrants, entrees, tables) :", flush=True)
+        for c in cand["code"]:
+            rr = c["relocation"]
+            print(f"      {c['range'][0]}..{c['range'][1]} {c['bytes']:5d} o {c['misses_per_block']:5.1f} "
+                  f"({c['per_byte']:.4f}/o) {c['difficulty']:9s} sortants rel. {rr['outgoing_pc_relative']}, "
+                  f"internes abs. {rr['internal_absolute']}, tables {rr['pc_relative_jump_tables']}, entrants "
+                  f"{rr['incoming_absolute']}+{rr['incoming_pc_relative']} (+{rr['data_pointers']} ptr), entrees "
+                  f"{rr['entry_point_count']} {c['region']}", flush=True)
+    return out
+
+
 def scenario(name, spec, a, stock_path, image_path):
     print(f"\n== {name} : {spec['what']}", flush=True)
     warm = (a.warm_smooth, a.warm_blocks)
-    sb, s_rows, s_pcm, s_mix = run(stock_path, "stock", spec, a.blocks_of(name), warm, cache=a.cache)
+    sb, s_rows, s_pcm, s_mix = run(stock_path, "stock", spec, a.blocks_of(name), warm,
+                                   cache=dict(a.cache, keep=False) if a.cache else None)
     ib, i_rows, i_pcm, i_mix = run(image_path, "image", spec, a.blocks_of(name), warm, cache=a.cache)
     blocks = a.blocks_of(name)
     trigs = trig_blocks(spec, blocks)
@@ -747,6 +937,8 @@ def scenario(name, spec, a, stock_path, image_path):
                 print(f"    {r['range'][0]}..{r['range'][1]} ({r['bytes']} o) {r['misses_per_block']:6.1f} "
                       f"(lect {r['read_misses_per_block']}, ecr {r['write_misses_per_block']}) {r['stages']} "
                       f"{r['region']}", flush=True)
+        if a.sram_model:
+            res["sram_model"] = sram_model(name, a, ib, i_rows, trigs, blocks, sc, ic)
     return res
 
 
@@ -786,11 +978,21 @@ def main():
     ap.add_argument("--cache-perturb", type=int, default=256,
                     help="borne perturb : lignes etrangeres chargees dans chaque cache avant chaque bloc")
     ap.add_argument("--penalties", default="20,40,80", help="penalites (cycles par ligne de 16 o) du cout estime")
+    ap.add_argument("--sram-model", default="",
+                    help="relocalisation modelisee en SRAM (image seule, borne warm, par rejeu des traces) : 'greedy' "
+                         "(ensembles cumulatifs par defauts evites par octet) et/ou 'nom=debut-fin[:code|data],...', "
+                         "separes par ';' ; voir README.md")
+    ap.add_argument("--sram-budget", default="",
+                    help="trous de SRAM libre en octets, separes par des virgules (ex. 2816,2304), pour l'ensemble "
+                         "code-budget de --sram-model greedy ; vide : pas d'ensemble")
     a = ap.parse_args()
     a.blocks_of = lambda n: a.retrig_blocks if SCENARIOS[n]["retrig"] else a.blocks
     a.penalties = [int(x) for x in a.penalties.split(",")]
+    a.sram_budget = [int(x, 0) for x in a.sram_budget.split(",") if x.strip()]
     a.cache = None if a.no_cache else dict(policy=a.cache_policy, perturb=a.cache_perturb,
-                                           bounds=("warm", "perturb", "flushed"))
+                                           bounds=("warm", "perturb", "flushed"), keep=bool(a.sram_model))
+    if a.sram_model and not a.cache:
+        sys.exit("--sram-model demande le modele de cache (sans --no-cache)")
     t0 = time.time()
     device = json.loads((ROOT / "tweaks/model-cycles_OS1.13/device.json").read_text(encoding="utf-8"))
 

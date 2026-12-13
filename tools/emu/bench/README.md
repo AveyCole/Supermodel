@@ -323,3 +323,160 @@ penalites supposees. Aucune mesure sur la machine (`hardware_tested: false`).
 - Etat des FX de la 3.08 (modes par projet, delay, HALL, sidechain) : valeurs laissees par le demarrage, pas celles
   d'un projet charge ; le scenario (d) n'est pas fait. Un seul jeu de parametres, sans p-lock ni modulation.
 - Aucune ecoute ni mesure sur la machine (`hardware_tested: false`).
+
+
+# Carte de la SRAM et relocalisation modelisee
+
+## Carte de la SRAM (`sram_map.py`)
+
+```sh
+.venv/bin/python tools/emu/bench/sram_map.py \
+    --image docs/flasher/Supermodel_Full_3.08_6786ab1d8e7b.syx \
+    --stock firmware/model-cycles_OS1.13.syx \
+    --output build/bench/sram-map-308.json
+```
+
+Environ 5 min. Pour chaque image, octet par octet sur `0x80000000..0x8000ffff` : contenu apres le demarrage natif,
+segments SMCLEAN1 poses en SRAM, references statiques (operandes desassembles par objdump dans l'image, les modules
+`0x466f0000..0x46a00000` et le code SRAM execute ; tables de mots `0x8000xxxx` ; references faibles), acces
+dynamiques (lectures, ecritures, instructions, eDMA) pendant l'init du moteur, la mise en place du banc et tous les
+blocs de `six`, `four`, `retrig` et `delay`. Sortie : plages libres au sens strict, trous de 256 o et plus (nuls, sans acces ni operande ; part dans les donnees et dans la BSS du stock) et carte
+par 16 o dans le JSON (`map16`, `holes`, `free`, `static_refs`, `runtime_map`).
+
+Ce que montre la 3.08 Full (`6786ab1d8e7b`) :
+
+- Pile, VBR, contexte : rien en SRAM. Pile initiale `0x48000000` (`movea.l` en `0x400004f2`, DDR), VBR
+  `0x40000000` (`movec` en `0x400cefc2`, les deux images), changement de tache `0x40000410` qui range les registres
+  dans le TCB pointe par `0x422fef30` (DDR) ; aucun `move.l #imm,sp` ni `lea abs,sp` vers `0x8000xxxx`.
+- Demarrage du stock (`0x4000045c`) : copie `0x4019b590..0x401a2a50` en `0x80000000` (donnees initialisees jusqu'a
+  `0x800074c0`, BSS jusqu'a `0x80008000`), puis `0x401a2a50..0x401aa140` en `0x80008000` (donnees jusqu'a
+  `0x8000f6f0`, BSS jusqu'a `0x80010000`). La 3.08 garde ce demarrage, puis son chargeur SMCLEAN1 (`0x401aa180` ->
+  `0x466f0000`) pose 6 segments en SRAM (25344 o bruts) : `0x80001c00..0x80006300`, `0x80007000..0x80007500`,
+  `0x8000a300..0x8000a600`, `0x8000b400..0x8000b600`, `0x8000b900..0x8000ba00`, `0x8000e600..0x8000f700`.
+- Occupe dans la 3.08 (contenu, references, acces) :
+
+| Plage | Taille | Contenu (preuve) |
+|---|---|---|
+| `0x80000000..0x80001c5c` | 7260 o | donnees initialisees du stock (references `0x4000xxxx`, `0x4013f4xx`.., tables `0x46709axx`) |
+| `0x80001c5c..0x800062b4` | 18008 o | zone 1 des tables CHORD du stock, reprise : code et tables Syntakt, `sram_audio337` (`0x80005268..0x800062b4`, execute par le banc : 1334 o) |
+| `0x800062b4..0x800070c4` | 3600 o | deux etats de voix Syntakt de 1800 o (`0x800062b4`, `0x800069bc`, references `0x46731104/08`) ; nuls apres demarrage, non touches par le banc (pas de voix Syntakt dans les scenarios) |
+| `0x800070c4..0x800074b4` | 1008 o | code et tables de mod (segment SMCLEAN `0x80007000..0x80007500`, execute) |
+| `0x80008000..0x8000cac0` | 19136 o | donnees initialisees du stock : anneaux USB `0x80009800..0x80009f00`, voix `0x8000bd98 + 0x30 t`, TCD et tampons eDMA (`0x8000a560`, `0x8000a780`, `0x8000b960`, `0x8000b588..0x8000b6a0`, `0x8000afd4`), brouillon `0x8000beb8..0x8000c8e8` |
+| `0x8000cac0..0x8000e6e0` | 7200 o | zone 2 des tables CHORD, reprise : quatre etats de voix Syntakt (`0x8000cac0 + 1800 k`) |
+| `0x8000e6e0..0x8000eae0` | 1024 o | queue SRAM_HOT de la 3.08 (code execute par le banc et tables) |
+| `0x8000eae0..0x8000f6f0` | 3088 o | donnees du stock lues a chaque bloc (sinus `0x8000eee4`, etc.), reposees par le segment `0x8000e600..0x8000f700` |
+
+- Libre, au sens prudent : seulement les deux fins de BSS du stock, nulles dans les deux images, sans aucun acces
+  dynamique (stock comme 3.08), sans operande qui pointe dedans, sans mention dans les notes ni dans les outils :
+
+| Trou | Taille | Ce qui reste a juger |
+|---|---|---|
+| `0x80007500..0x80008000` | 2816 o | apres le segment SMCLEAN `0x80007000..0x80007500` (contenu jusqu'a `0x800074b4`) ; un `move.l #0x80007fff,d2` (`0x467d46b6`) est une constante, pas une adresse ; tables et references faibles dedans : valeurs `0x8000xxxx` (masques, table monotone `0x46709e00`), verifiees a la main |
+| `0x8000f700..0x80010000` | 2304 o | apres le segment SMCLEAN `0x8000e600..0x8000f700` ; 37 adresses de « tables » viennent de tables de masques/coefficients (`0x4014e2ea`, `0x4015bc26`, `0x40161fd8`...), pas de pointeurs |
+
+  Soit 5120 o, en deux morceaux. Les autres trous du JSON (`holes`) sont dans les donnees initialisees du stock :
+  objets nuls au depart et servis hors du banc (anneaux USB, etats des voix Syntakt, brouillon partage), donc pas
+  libres. Le bootstrap (menu de demarrage) se sert aussi de la SRAM (note 222, `0x80007a04`) mais l'OS la recharge
+  au demarrage : sans effet en marche.
+- Ce que le banc ne voit pas : le main, l'interface, le sequenceur, l'USB, le MIDI, les autres interruptions, les
+  voix Syntakt, les machines non jouees. Une adresse calculee (base + index) n'apparait statiquement que par sa base :
+  un objet de BSS du stock que seul le code non execute atteint par une base plus basse resterait invisible. Les deux
+  trous restent donc « libres d'apres le banc et le desassemblage », pas prouves sur la machine.
+
+## Relocalisation modelisee en SRAM (`--sram-model`)
+
+```sh
+.venv/bin/python tools/emu/bench/audio_block.py \
+    --image docs/flasher/Supermodel_Full_3.08_6786ab1d8e7b.syx --stock firmware/model-cycles_OS1.13.syx \
+    --output build/bench/audio-block-308-sram.json --scenarios four,six,retrig \
+    --sram-model greedy --sram-budget 2816,2304
+```
+
+Option a part, sans effet sur le lancement standard (memes nombres, JSON identique hors `seconds`). Les traces de
+l'image (chauffe comprise) sont gardees puis rejouees dans un modele `warm` neuf ou les plages donnees sont traitees
+comme de la SRAM : une ligne de code relocalisee ne rate jamais et n'occupe aucune ligne du cache I ; une donnee
+relocalisee est un acces SRAM, sans defaut ni allocation dans le cache D. Le compte d'instructions ne change pas.
+Controle `ok` a chaque scenario : le rejeu sans relocalisation redonne exactement le modele `warm` du bloc.
+
+- `greedy` : les pires plages de code (par fonction, `cache.code_ranges`, 10 au plus), triees par defauts evites par
+  octet, en ensembles cumulatifs `code1`, `code2`, `code4`, `code8`, `codeN` ; `code-budget<trous>` : les memes plages
+  placees au premier trou qui convient (arrondies a 16 o) dans les trous donnes par `--sram-budget` ; donnees, a
+  part car plus invasives : `data-voix` (structures des voix, de la premiere a la derniere plage chaude de
+  `0x42300000..0x42310000`), `data-tables` (tables chaudes), `data-tout`, puis `code4+data-tables` et
+  `code-tout+data-tout`.
+- `nom=debut-fin[:code|data],...` : un ensemble explicite (plusieurs, separes par `;`), p. ex.
+  `--sram-model "tm_render=0x4692d000-0x4692d1a0:code"`.
+- Pour chaque plage de code candidate, `reloc.py` lit l'image demarree (OS et modules) et compte ce qu'un deplacement
+  casserait : sorties relatives vers l'exterieur (`bsr`, `bra`, `jsr %pc@`), tables de sauts relatives au PC,
+  entrees absolues et relatives depuis l'exterieur, points d'entree, mots alignes qui pointent dedans (tables de
+  pointeurs) ; difficulte `facile` (une entree, rien a reecrire au-dela de ses appelants), `moyen`, `difficile`.
+
+Resultat 3.08 Full, `four`, borne `warm`, regime (defauts par bloc ; cout estime contre la 3.08 et contre le stock) :
+
+| Ensemble | Code | Donnees | I | D | Reecr. | Lignes DDR | P=20 | P=40 | P=80 |
+|---|---|---|---|---|---|---|---|---|---|
+| 3.08 actuelle | 0 | 0 | 1603 | 371 | 216 | 1396 | stock +11,9 % | +27,0 % | +44,7 % |
+| `code1` (`0x4692d000`) | 400 | 0 | 1554 | 371 | 216 | 1371 | -0,9 % ; +10,9 % | -1,3 % ; +25,4 % | -1,6 % ; +42,4 % |
+| `code2` | 1006 | 0 | 1514 | 371 | 216 | 1333 | -1,6 % ; +10,1 % | -2,3 % ; +24,1 % | -2,9 % ; +40,5 % |
+| `code4` | 2746 | 0 | 1380 | 371 | 216 | 1246 | -4,0 % ; +7,3 % | -5,8 % ; +19,7 % | -7,3 % ; +34,1 % |
+| `code-budget2816+2304` | 4772 | 0 | 1241 | 371 | 216 | 1143 | -6,5 % ; +4,5 % | -9,3 % ; +15,1 % | -11,9 % ; +27,6 % |
+| `code8` | 6996 | 0 | 1118 | 371 | 216 | 1067 | -8,8 % ; +2,0 % | -12,5 % ; +11,1 % | -15,9 % ; +21,7 % |
+| `code10` | 9812 | 0 | 985 | 371 | 216 | 963 | -11,2 % ; -0,6 % | -15,9 % ; +6,7 % | -20,3 % ; +15,4 % |
+| `data-voix` | 0 | 4768 | 1603 | 104 | 47 | 1396 | -7,9 % ; +3,0 % | -11,2 % ; +12,7 % | -14,3 % ; +24,0 % |
+| `data-tables` | 0 | 2432 | 1603 | 221 | 129 | 1396 | -4,3 % ; +7,1 % | -6,1 % ; +19,2 % | -7,7 % ; +33,5 % |
+| `code4+data-tables` | 2746 | 2432 | 1380 | 221 | 129 | 1246 | -8,3 % ; +2,6 % | -11,8 % ; +11,9 % | -15,1 % ; +22,9 % |
+| `code-tout+data-tout` | 9812 | 7200 | 985 | 73 | 36 | 963 | -19,8 % ; -10,3 % | -28,3 % ; -8,9 % | -35,9 % ; -7,3 % |
+
+Par etape (`four`, I / D) : 3.08 V 883 / 226, X 491 / 85, F 102 / 31, L 90 / 25 ; `code-budget` V 698, X 325, F 96,
+L 88 ; `data-voix` D V 47, X 24, F 16, L 17. `six` (3.08 : -6,3 / +4,5 / +16,2 % contre le stock) : `code1`
+(`0x400a7e6c`, 260 o) -1,0 / -1,3 / -1,7 % ; `code-budget` (3934 o) -6,8 / -9,6 / -12,0 %, soit -12,7 / -5,6 / +2,2 %
+contre le stock ; `data-voix` (2800 o) -6,6 / -9,3 / -11,6 %. `retrig` (3.08 : +4,6 / +19,2 / +36,3 %) :
+`code-budget` (4772 o) -6,6 / -9,4 / -11,9 % ; `data-voix` -7,2 / -10,3 / -13,0 %. Detail par etape et au trig dans
+le JSON (`sram_model`).
+
+- **Effet marginal** : chaque ensemble evite 1,25 a 1,5 fois les defauts propres de ses plages (`four` : `code1` 49
+  pour 39, `code-budget` 361 pour 280, `code10` 618 pour 484 ; `six` : `code10` 508 pour 362), parce que les lignes
+  liberees cessent de chasser le reste. Pas de coude : meme `code10` laisse 963 lignes de DDR pour 512 lignes de
+  cache I, et la baisse reste a peu pres proportionnelle aux octets deplaces. Il faudrait sortir pres de la moitie du
+  code du bloc pour que le reste tienne dans le cache.
+- **Ce qui tient dans les 5120 o libres** : `code-budget` en `four` et `retrig` = `0x4692d000`, `0x40056b42`,
+  `0x400567ba`, `0x400aa08c`, `0x40057b86`, `0x400ab3b0` (4772 o, environ -6,5 / -9,3 / -11,9 %), mais quatre de ces
+  plages sont du code de l'OS 1.13 difficile a deplacer (ci-dessous). `data-voix` (4768 o) ne tient dans aucun des
+  deux trous (2816 o au plus) et demanderait de deplacer les structures des voix, adressees par l'OS depuis la base de
+  la piste : invasif.
+
+Candidats de code (`four`, defauts par bloc de regime, analyse de `reloc.py`) :
+
+| Plage | Taille | Defauts | /octet | Difficulte | Pourquoi |
+|---|---|---|---|---|---|
+| `0x4692d000..0x4692d1a0` | 416 o | 39,0 | 0,094 | facile | module 3.08 `tm_render` (`tools/machines/track_fx/native-two-mix300.S`, lie par `ld` a `CODE`), une seule entree : `jmp 0x4692d000` pose en `0x400a9884` ; sorties `jmp 0x400a988c` et `rts` absolues ; le `jmp %pc@` interne reste dans la fonction |
+| `0x4691fa00..0x4691fe84` | 1156 o | 60,0 | 0,052 | facile | module 3.08 `om_osc` (`steady-mod-second.S`) et son installeur ; entree `jmp` pose en `0x400a82cc` par `move.l #om_osc` (`0x4691fe70`) ; sorties `jmp 0x400a8330` et `jmp 0x46905d22` absolues |
+| `0x40056b42..0x40056da0` | 606 o | 38,0 | 0,063 | moyen | OS 1.13 : 3 entrees, 4 appels absolus + 1 relatif a reecrire, 1 pointeur, 1 sortie relative |
+| `0x400567ba..0x40056b50` | 918 o | 53,5 | 0,058 | difficile | mixeur de l'OS : 3 tables de sauts relatives au PC, 5 sorties relatives |
+| `0x400aa08c..0x400aa3d0` | 836 o | 48,0 | 0,057 | difficile | boucle des voix : aucun appel direct mais 12 mots de table qui pointent dedans (aiguillage par machine) |
+| `0x40057b86..0x40058030` | 1194 o | 67,0 | 0,056 | difficile | apres l'entree de la reverb : 3 entrees, 3 pointeurs |
+| `0x46947038..0x46947770` | 1848 o | 67,7 | 0,037 | difficile | nouveau delay de la 3.08 : 8 entrees, 7 appels relatifs depuis le module |
+
+Ensembles explicites des deux modules (`--sram-model "tm_render=0x4692d000-0x4692d1a0:code;om_osc=0x4691fa00-0x4691fe84:code;tm+om=..."`) :
+`four` `tm_render` I 1554 (-49), -0,9 / -1,3 / -1,6 % ; `om_osc` I 1526 (-77), -1,4 / -2,0 / -2,5 % ; les deux
+(1572 o) I 1477 (-126), -2,3 / -3,3 / -4,1 % ; `six` les deux -2,1 / -3,0 / -3,8 %.
+
+### Realisme et limites
+
+- Deplacer du code : un module de la 3.08 est lie par `ld` a l'adresse `CODE` de son generateur ; le placer en SRAM
+  revient a changer cette adresse et a faire poser le segment par le chargeur SMCLEAN1 (comme `sram_audio337`). Les
+  `jmp`/`jsr` absolus restent justes ; ce qui casse : les `bsr`/`bra`/`jsr %pc@` vers l'exterieur (portee de 16 bits
+  ou deplacement relatif faux), les tables de sauts relatives au PC, les pointeurs vers la plage dans les tables,
+  les litteraux `#adresse` des installeurs. Pour l'OS 1.13 (`0x4005xxxx`, `0x400axxxx`) : copier la fonction en SRAM
+  et poser un `jmp` (trampoline) a son ancienne adresse, reecrire chaque appel ou pointeur trouve, ou garder
+  l'original et ne deplacer qu'une boucle interne. `reloc.py` ne voit que les references directes : un calcul
+  d'adresse ou un pointeur ecrit a l'execution lui echappe.
+- Les plages de `cache.code_ranges` vont du premier au dernier octet rate d'une fonction, pas de son entree a son
+  `rts` : une vraie relocalisation deplace la fonction entiere (souvent un peu plus grande).
+- Rien ne change dans le compte d'instructions : ni le cout d'un trampoline, ni l'attente d'une SRAM partagee avec
+  l'eDMA (le bus SRAM sert aussi les TCD et tampons audio ; contention non modelisee). La SRAM est supposee repondre
+  en un cycle (note 26), non mesure.
+- Une donnee relocalisee doit l'etre en entier (`data-voix` prend l'enveloppe des plages chaudes) ; les structures
+  des voix sont adressees depuis la base de la piste par l'OS : les deplacer touche tout l'OS.
+- Borne `warm` seule (le rejeu ne refait pas `perturb` ni `flushed`) ; `delay` n'a pas de modele de cache dans ce
+  banc et n'est pas rejoue.

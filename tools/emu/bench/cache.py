@@ -219,14 +219,39 @@ COUNTERS = ("i_fetch", "i_miss", "i_sram", "i_other", "d_read", "d_read_miss", "
             "d_wt_store", "d_uncached", "d_sram", "d_periph", "d_bench", "d_other")
 
 
-class Model:
-    """I + D pour une borne : 'warm', 'perturb' (N lignes etrangeres par cache avant chaque bloc) ou 'flushed'."""
+def reloc_lines(ranges):
+    """Plages [(debut, fin)] en octets -> ensemble des numeros de ligne de 16 octets qu'elles touchent."""
+    out = set()
+    for lo, hi in ranges:
+        out.update(range(lo >> LINE_BITS, (hi + (1 << LINE_BITS) - 1) >> LINE_BITS))
+    return frozenset(out)
 
-    def __init__(self, config, bound, policy="rr", perturb=0):
+
+def merge_ranges(ranges):
+    """Union de plages [(debut, fin)] : liste triee sans recouvrement."""
+    out = []
+    for lo, hi in sorted(ranges):
+        if out and lo <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], hi))
+        else:
+            out.append((lo, hi))
+    return out
+
+
+class Model:
+    """I + D pour une borne : 'warm', 'perturb' (N lignes etrangeres par cache avant chaque bloc) ou 'flushed'.
+    reloc (facultatif) : dict(code=[(debut, fin)], data=[(debut, fin)]) traitees comme si elles vivaient en SRAM
+    (relocalisation modelisee, --sram-model) : une ligne de code de ces plages est lue en SRAM (i_sram, ni defaut ni
+    ligne de cache occupee), un acces aux donnees de ces plages est un acces SRAM (d_sram, ni defaut ni allocation)."""
+
+    def __init__(self, config, bound, policy="rr", perturb=0, reloc=None):
         self.cfg, self.bound, self.perturb = config, bound, perturb
         self.icache, self.dcache = Cache(policy), Cache(policy)
         self.alien = 0x7f000000 >> LINE_BITS          # lignes etrangeres : jamais touchees par le banc
         self.between_wb = 0
+        reloc = reloc or {}
+        self.ireloc = reloc_lines(reloc.get("code", ()))
+        self.dreloc = reloc_lines(reloc.get("data", ()))
 
     def before_block(self):
         if self.bound == "flushed":
@@ -247,6 +272,7 @@ class Model:
         icls, dcls = self.cfg.i_class, self.cfg.d_class
         ic, dc = self.icache, self.dcache
         ilookup, ifill, dlookup, dfill, dirty = ic.lookup, ic.fill, dc.lookup, dc.fill, dc.dirty
+        ireloc, dreloc = self.ireloc, self.dreloc
         last_d = -1
         for ev in trace:
             kind = ev & 3
@@ -254,6 +280,9 @@ class Model:
             line = ev >> 5
             c = out[st]
             if kind == KIND_I:
+                if ireloc and line in ireloc:          # code relocalise en SRAM (modele)
+                    c["i_sram"] += 1
+                    continue
                 cl = icls[line >> 20]
                 if cl == "cb":
                     c["i_fetch"] += 1
@@ -267,6 +296,9 @@ class Model:
                     c["i_sram"] += 1
                 else:
                     c["i_other"] += 1
+                continue
+            if dreloc and line in dreloc:              # donnees relocalisees en SRAM (modele)
+                c["d_sram"] += 1
                 continue
             cl = dcls[line >> 20]
             w = kind == KIND_W
