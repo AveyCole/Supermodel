@@ -73,8 +73,10 @@ Meme demarrage a froid (`portable.Booted`), mais chaque bloc de 32 trames execut
     --output build/bench/audio-block-308.json
 ```
 
-Environ 5 min. Options : `--scenarios six,four,retrig`, `--blocks` (40), `--retrig-blocks` (96), `--warm-smooth`
-(800), `--warm-blocks` (4), `--no-reference`. Sortie non nulle si une ligne `ECHEC` s'affiche.
+Environ 8 min, modele de cache compris. Options : `--scenarios six,four,retrig,delay`,
+`--blocks` (40), `--retrig-blocks` (96), `--delay-blocks` (240), `--warm-smooth` (800), `--warm-blocks` (4),
+`--no-reference`, `--no-cache`, `--cache-policy rr|lru` (rr), `--cache-perturb` (256), `--penalties` (20,40,80). Sortie
+non nulle si une ligne `ECHEC` s'affiche.
 
 ## Etapes et adresses
 
@@ -110,7 +112,22 @@ Mise en place, identique pour les deux images : reglages globaux par defaut `0x4
 `measure_playback_stages.py` de l'auteur, mot de niveau de piste 16384 pour que la somme ne sature pas, velocite ->
 destination neutre) ; 800 appels de lissage (les parametres lisses egalent les bruts, verifie) ; MACSR `0x20` et
 accumulateurs a 0 avant chaque bloc comme l'IRQ `0x40058ca0` (sinon le LFO `0x400918b0` bloque dans `0x40092272`) ;
-attente DMA `0xfc0453de` lue a 0 (transfert fini tout de suite) ; 4 blocs de chauffe sans trig. Contexte (`fp-44` de
+eDMA emule (`edma.py`, voir plus bas) ; temps de delay lisse de l'OS d'origine `0x8000b980` pose a son point fixe ;
+4 blocs de chauffe sans trig.
+
+eDMA et temps de delay. Le delay et la reverb d'origine ne lisent ni n'ecrivent leurs lignes eux-memes :
+`0x4005802e` programme le canal eDMA 30 (TCD `0xfc0453c0` : prises du delay `0x4a40xxxx`/`0x4a7ffbf0` et des peignes
+de la reverb `0x4a3dxxxx`, vue sans cache, vers la SRAM `0x8000b588..`, puis chaine scatter/gather `0x8000b960`) et le
+mixeur le canal 42 (TCD `0xfc045540` : SRAM `0x8000b590` vers la ligne du delay, puis ecritures de la reverb), et
+attend la fin sur le CSR `0xfc0453de`. `edma.py` execute chaque transfert au START (boucles mineures et majeures,
+SOFF/DOFF, modulo SMOD/DMOD, SLAST/DLAST, scatter/gather), instantanement et hors caches. Sans lui, les tampons de
+prises restaient perimes et le stock rendait un signal humide faux des le bloc 2. Le temps de delay d'origine est la
+cible `t = ((p + 256) * 48000 >> 10) * 900 / tempo` (bornee a 384000 echantillons ; `p` = premier mot de
+`params+428`, tempo `0x40149310` en 1/120 de BPM, 14400 = 120 BPM dans les deux images apres le demarrage) lissee dans
+`0x8000b980` (`x <- (255 (x >> 1) + 32 (t >> 1)) >> 7`). Apres un demarrage a froid ce mot vaut 0 : le delay partait
+d'un temps nul et glissait pendant des centaines de blocs. Le banc le pose a son point fixe `64 (t >> 1)` et verifie
+qu'un appel natif de `0x4005802e` le laisse inchange. Le delay de la 3.08 (`0x46947038`, moteur a 12 kHz) refait le
+meme calcul de `t` et prend la cible sans lissage a sa premiere activation. Contexte (`fp-44` de
 l'IRQ) : `0x800015a0`, masques trig/LFO/evenement = trig, release 0, SND_KILL 0, arret 0, tampon de sortie `k & 1`.
 
 Scenarios :
@@ -119,6 +136,9 @@ Scenarios :
 - `four` : KICK, SNARE, METAL, CHORD sur les pistes 1-4, envois delay et reverb a 64, PUNCH, trig au bloc 0 ;
   pistes 5-6 jamais declenchees ;
 - `retrig` : `four` redeclenche toutes les 24 blocs (16 ms) pendant que les notes sonnent, 96 blocs ;
+- `delay` : KICK, SNARE, METAL sur les pistes 1-3 (pas de CHORD, dont l'ECO change le PCM), envoi delay 64 seul,
+  temps `1792` (6000 echantillons = 1/16 de note a 120 BPM = 187,5 blocs), trig au bloc 0, 240 blocs ; chaque image est
+  rejouee sans envoi et le signal humide est la difference des sorties mixees ;
 - FX par piste, HALL et sidechain de la 3.08 : pas de scenario. Leur etat (mode, actif, pret, gain) vit dans le BSS
   des modules, sans table de symboles dans le depot (`BUILD.json` ne donne que des drapeaux) ; sidechain et HALL sont
   des crochets de build plus un etat d'interface, pas des parametres du bloc brut. Les allumer par la memoire
@@ -149,10 +169,10 @@ Instructions par bloc, stock / 3.08 (moyennes ; part du bloc en regime ; SRAM en
 |---|---|---|---|---|---|
 | V | 45993 / 41131 | 45695 / 38319 (-16,1 %) | 60,4 / 57,9 % | 24 % | 460 / 674 |
 | F | 6755 / 6714 | 6755 / 6714 | 8,9 / 10,1 % | 73 % | 65 / 109 |
-| X | 20182 / 9150 | 20146 / 17553 (-12,9 %) | 26,6 / 26,5 % | 0 % | 337 / 496 |
+| X | 20182 / 9150 | 20142 / 17553 (-12,9 %) | 26,6 / 26,5 % | 0 % | 337 / 496 |
 | L | 1109 / 1582 | 1029 / 1502 | 1,4 / 2,3 % | 0 % | 46 / 91 |
 | S | 2033 / 2033 | 2033 / 2033 | 2,7 / 3,1 % | 0 % | 24 / 24 |
-| bloc | 76076 / 60660 | 75662 / 66172 (-12,5 %) | | 21 % | 923 / 1396 |
+| bloc | 76076 / 60660 | 75658 / 66172 (-12,5 %) | | 21 % | 923 / 1396 |
 
 `retrig` (96 blocs) : bloc 75808 / 61644 au trig, 75656 / 61257 en regime ; V 45766 / 35835 et 45701 / 33411.
 
@@ -166,32 +186,140 @@ Instructions par bloc, stock / 3.08 (moyennes ; part du bloc en regime ; SRAM en
   66172 en regime (+8 %), quand les FX se reveillent (X 20881, init du moteur de delay `0x46947000`). Le stock a son
   maximum au meme bloc (77160). Un retrig sur des notes qui sonnent ne coute qu'environ 500 instructions de plus dans
   les deux images.
-- **Pistes muettes** : dans `four` et `retrig`, V de la 3.08 tombe de 38300 a 25600 au bloc 60 (64e bloc apres la
-  mise en place) et y reste ; le stock ne bouge pas. Disparaissent alors `0x4691fc00..0x4691feff`, `0x4692d000..`, du
-  code SRAM `0x80005c00..` et `0x400a95xx/9dxx`, sans changer le PCM des pistes 1-4 ; les pistes 5-6, jamais
-  declenchees, sont muettes. Probablement un saut des voix inactives apres un delai ; non verifie plus avant. Le
-  regime de `four` (40 blocs) est avant cette bascule ; celui de `retrig` la melange.
+- **Pistes muettes** : dans `four` et `retrig`, V de la 3.08 tombe de 38308 a 25594 au bloc 60 et y reste ; le stock
+  ne bouge pas. Cause verifiee : la 3.08 saute le rendu d'une voix inactive. En `0x46702020`, un compteur par voix
+  (octet `+0x5e + voix` d'une structure globale, remis a 0 quand la machine change) est compare a 64 ; a 64 ou plus, si
+  la structure de la voix (table `0x467020dc` : `0x42308828 + 0x31c * voix`) a `+560 = 0`, `+564 = 0` et `+572 = 1`,
+  le code saute en `0x8000e944` (retour 1, voix non rendue) au lieu de `0x8000e930`. Au bloc 60 (64e bloc apres le
+  debut de la mise en place, chauffe comprise), seules les voix 5 et 6, jamais declenchees, prennent ce saut
+  (`0x4670204e`, verifie bloc par bloc) ; les pistes 1-4 sont toujours rendues et leur PCM ne change pas. Disparaissent
+  alors `0x4691fc00..0x4691feff`, `0x4692d000..`, du code SRAM `0x80005c00..` et `0x400a95xx/9dxx`. Le regime de `four`
+  (40 blocs) est avant cette bascule et compte donc le rendu de deux voix muettes ; celui de `retrig` la melange. Sur
+  la machine, une piste muette depuis plus de 64 blocs (43 ms) ne coute plus son rendu dans la 3.08.
 - **Empreinte de code** : le bloc touche 1065 lignes DDR distinctes dans le stock (plus de deux fois les 512 lignes du
   cache de 8 Ko) et 1229 a 1396 dans la 3.08, malgre 21 % des instructions en SRAM. L, F et R* touchent aussi plus de
   lignes. Une baisse d'instructions peut donc coexister avec plus de defauts de cache.
 - **PCM** : seules les voix CHORD different, et redeviennent identiques avec le detour `0x400a8906` remis (`chord_fast`
   ECO, voir plus haut). Sortie mixee : dans `six`, identique une fois ce detour remis. Dans `four` et `retrig`, elle
-  differe encore (1,36 M pour une crete de 5,4 M) ; identique au bit pres sur tous les blocs quand on remet en plus
-  le chemin mixeur/FX. La difference est donc dans le chemin FX de la 3.08, sans en connaitre la cause exacte : sur
-  260 blocs avec le seul envoi delay, le stock donne du signal humide des le bloc 2, la 3.08 aucun. Le nouveau delay
-  (`0x46804e1c` -> `0x4680222a` -> `0x467a1354` -> `0x46947000`) calcule sa longueur a partir du premier mot de
-  `params+428` et du tempo `0x40149310` ; une longueur bien plus grande expliquerait l'absence d'echo, non verifie.
+  differe encore (1,19 M pour une crete de 5,5 M) ; identique au bit pres sur tous les blocs quand on remet en plus
+  le chemin mixeur/FX. La difference est donc dans le chemin FX de la 3.08.
+- **Delay** : l'absence d'echo de la 3.08 sur 260 blocs etait attendue, et l'echo du stock des le bloc 2 un artefact
+  du banc. Avec `params+428 = 11000` et 120 BPM, les deux images calculent la meme cible de 32976 echantillons
+  (0,687 s, environ 1030 blocs ; la 3.08 la range `(t + 2) >> 2 << 8` = 2110464 pour son moteur a 12 kHz). Le signal
+  humide precoce du stock venait du temps lisse `0x8000b980` parti de 0 et des tampons de prises que le DMA non emule
+  ne remplissait pas. Avec l'eDMA et le point fixe, `delay` donne le premier bloc humide a 188 dans les deux images
+  (attendu 187,5) ; humide 3.08 contre stock : correlation 0,925, energie 0,84, ecart max 576168 pour une crete de
+  1,42 M (stock) et 0,94 M (3.08) : meme retard, pas le meme son (nouveau moteur a 12 kHz). Le moteur de la 3.08
+  rend aussi du silence quand son entree reste sous 65536 (`0x469470cc`), sans queue ; consequence a l'ecoute non
+  verifiee. Dans `four` et `retrig`, aucune des deux images n'a d'echo dans la fenetre mesuree.
+
+# Modele de cache (`cache.py`)
+
+`audio_block.py` le lance par defaut : chaque ligne de code executee (crochet `UC_HOOK_CODE`) et chaque acces aux
+donnees (`UC_HOOK_MEM_READ|WRITE`, plus les lectures du MAC avec chargement, faites par `emac_state` hors Unicorn)
+alimentent un cache I et un cache D par image, persistants d'un bloc a l'autre, sur les memes scenarios.
+
+## Configuration, lue dans les images
+
+- Executes juste avant le main (`0x40000548`, `0x40000552`, dans les deux images, apres `0x40000542`) :
+  `CACR = 0xa50ce100`, `ACR0 = 0x4007e020`. Le bootloader (section 2) a laisse `ACR0 = ACR1 = 0` et
+  `CACR = 0x0008c000` (offsets `0x4d2..0x4e0`), `RAMBAR1 = 0x80000235` ; ACR2/ACR3 ne sont jamais ecrits (0 au reset).
+  Le chargeur SMCLEAN1 de la 3.08 ecrit `CACR = 0x000cc100` pendant le demarrage (`0x401aa19a`, `0x466f0064`, notes
+  par `portable.Booted.boot_movec`), puis le main de l'OS remet la valeur ci-dessus. Configuration finale identique
+  dans les deux images (controle `ok`).
+- `CACR 0xa50ce100` (bits de `arch/m68k/include/asm/m54xxacr.h`) : DEC (cache D actif), DESB (tampon d'ecriture),
+  DDCM = 10 (donnees hors ACR : sans cache, precis), DCINVA, BEC, BCINVA, IEC (cache I actif), DNFB, ICINVA ;
+  IDCM = 0 (instructions hors ACR : en cache) ; bit `0x4000` non decode.
+- `ACR0 0x4007e020` : `0x40000000..0x47ffffff`, tout mode, copyback. Donc : DDR `0x40..0x47` en copyback (code et
+  donnees) ; vue sans cache `0x48..0x4f` (lignes du delay et de la reverb, `0x4a3ed0xx`) sans cache en donnees ; SRAM
+  `0x80000000` hors cache (RAMBAR) ; peripheriques `0xec/0xfc` hors cache.
+- Statique, non execute par le banc : la 3.08 contient aussi `ACR1 = 0x4c03e000` (`0x4c000000..0x4fffffff`,
+  write-through) en `0x46730dc2` et dans la fin de l'image (`0x401bda9a` etc.), dans une routine d'effacement du BSS qui
+  finit par `jmp 0x4000053a`, et `CACR = 0xa40ce100` (meme valeur sans DCINVA) en `0x467afa62`. Aucun appel direct
+  trouve ; non resolu. Sans effet ici : le bloc n'accede a rien entre `0x4c000000` et `0x4fffffff`.
+
+## Hypotheses
+
+- Geometrie : 8 Ko I + 8 Ko D, 4 voies, lignes de 16 octets, 128 ensembles (MCF54418RM ch. 6, note 155 ; note 26).
+- Remplacement : pseudo round-robin par ensemble (un compteur de 2 bits par ensemble, avance a chaque remplissage),
+  `--cache-policy lru` pour la sensibilite. Le manuel n'est pas dans le depot : la politique exacte n'est pas verifiee.
+- Copyback : allocation en lecture et en ecriture, ligne sale reecrite a l'eviction ; write-through : pas
+  d'allocation en ecriture ; sans cache : chaque acces compte un acces isole au bus.
+- Bornes entre deux blocs (l'OS qui tourne entre deux IRQ n'est pas execute) : `warm` (etat garde, meilleur cas),
+  `perturb` (256 lignes etrangeres chargees dans chaque cache avant chaque bloc, la moitie du cache), `flushed`
+  (caches vides, pire cas ; les reecritures des lignes sales perdues ne sont pas comptees).
+- Pile et contexte du banc (`0x9f00xxxx`) comptes a part (`d_bench`) : l'emplacement de la vraie pile de l'IRQ n'est
+  pas etabli.
+- Cout estime, pas des cycles : instructions + P x (defauts I + defauts D + reecritures) + P/2 x (acces sans cache +
+  ecritures write-through), P = 20, 40, 80 cycles par ligne (hypothese, aucune mesure de la latence DDR2 8 bits).
+
+Controles (`ok` a chaque lancement, rr et lru) : 4 Ko de code ou de donnees parcourus deux fois -> 256 defauts puis
+0 ; 16 Ko -> 1024 puis 1024 ; 5 lignes du meme ensemble (pas de 2 Ko) x 10 tours -> 50 defauts, 4 lignes -> 4.
+
+## Resultat 3.08 Full (rr)
+
+Defauts par bloc, stock / 3.08, regime (trig) ; D = defauts en lecture + en ecriture :
+
+| | `warm` I | `warm` D | `warm` reecr. | `flushed` I | `flushed` D |
+|---|---|---|---|---|---|
+| `six` | 1097 / 1360 (594 / 778) | 181 / 399 (49 / 219) | 75 / 194 | 1097 / 1372 (690 / 871) | 499 / 625 |
+| `four` | 982 / 1603 (595 / 839) | 96 / 371 (49 / 220) | 51 / 216 | 1008 / 1619 (691 / 921) | 463 / 620 |
+| `retrig` | 983 / 1558 (888 / 1388) | 99 / 334 (84 / 289) | 53 / 191 | 1009 / 1571 (932 / 1417) | 463 / 586 |
+
+Par etape, `four`, `warm`, regime : I V 539 / 883, X 326 / 491, F 50 / 102, L 44 / 90, S 21 / 22, R* 1 / 16 ;
+D V 66 / 226, X 28 / 85, F 1 / 31, L 1 / 25. Acces sans cache : 64 / 64 (ecritures du mixeur en `0x4a3ed000..`,
+etape X) ; donnees en SRAM 17956 / 14669. `perturb` est entre les deux bornes, pres de `flushed`. Tableaux complets
+(toutes etapes, trois bornes, trig et regime) dans la sortie et le JSON (`cache`, `cache_offenders`).
+
+Cout estime en regime, stock / 3.08 (`warm`) : `six` P=20 99936 / 93645 (-6 %), P=40 +4,5 %, P=80 +16 % ; `four`
+P=20 +12 %, P=40 +27 %, P=80 +45 % ; `retrig` +5, +19, +36 %. En `flushed` : `six` -9, 0, +9 % ; `four` +7, +18, +29 %.
+
+- **Le code ne tient pas dans le cache, dans aucune des deux images.** Le bloc touche 923 a 1065 lignes de DDR dans le
+  stock et 1229 a 1397 dans la 3.08 pour 512 lignes de cache I : meme garde chaud, le stock rate environ 1000 lignes
+  par bloc et la 3.08 1360 a 1600 (+24 a +63 %). Les borner `warm` et `flushed` donne presque le meme compte : le code
+  se chasse lui-meme a chaque bloc.
+- **Donnees** : la 3.08 a 2 a 4 fois plus de defauts D en `warm` (structures de voix `0x42308820..0x42309ac0`, tables
+  lues dans les modules, `0x40a78970..`) et 2,5 a 4 fois plus de reecritures.
+- Moins d'instructions (-12,5 a -25 %) mais plus de defauts : selon la penalite, le bloc de la 3.08 coute autant ou
+  plus que le stock des que les envois FX sont actifs. Estimation seulement.
+
+Pires plages de code de la 3.08 (`four`, `warm`, defauts I par bloc de regime) :
+
+| Plage | Taille | Defauts | Etape | Region |
+|---|---|---|---|---|
+| `0x46947038..0x46947770` | 1848 o | 67,7 | X | module 3.08 (nouveau delay) |
+| `0x40057b86..0x40058030` | 1194 o | 67,0 | X | OS 1.13 (apres l'entree de la reverb `0x400579c4`) |
+| `0x4691fa00..0x4691fe60` | 1120 o | 60,0 | V | module 3.08 |
+| `0x400567ba..0x40056b50` | 918 o | 53,5 | X | OS 1.13 (mixeur) |
+| `0x400aa08c..0x400aa3d0` | 836 o | 48,0 | V | OS 1.13 (boucle des voix) |
+| `0x4005802e..0x40058480` | 1106 o | 41,9 | V | OS 1.13 (`0x4005802e`, appele depuis V) |
+| `0x4692d000..0x4692d190` | 400 o | 39,0 | V | module 3.08 |
+| `0x40056b42..0x40056da0` | 606 o | 38,0 | X | OS 1.13 |
+| `0x400ab3b0..0x400ab6f0` | 832 o | 35,0 | V | OS 1.13 (boucle des voix) |
+| `0x400aae88..0x400ab250` | 968 o | 34,0 | V | OS 1.13 (boucle des voix) |
+
+Pires plages de donnees (meme borne) : `0x42309010..0x42309690` (1664 o, 49,8, V), `0x42308820..0x42308e90`
+(1648 o, 49,2, V), `0x40a78970..0x40a78c90` (800 o, 28,6, X/F), `0x42309800..0x42309ac0` (704 o, 26,3, V),
+`0x4673c220..0x4673c620` (1024 o, 21,3 en lecture, V, module 3.08), `0x40fe4b90..0x40fe4df0` (608 o, 18,9, X). Une
+plage de code est regroupee par fonction (plus grande cible de `jsr`/`bsr`/`jmp` vue en dessous, a moins de 16 Ko).
+
+## Limites du modele
+
+Pas des cycles : ni pipeline, ni tampon d'ecriture (DESB), ni tampon de remplissage, ni prechargement du fetch, ni
+cache de branchements, ni contention du bus avec l'eDMA (qui copie hors caches et sans duree), ni coherence DMA/cache.
+L'OS entre deux blocs n'est pas execute : seules les trois bornes l'encadrent. Politique de remplacement et
+penalites supposees. Aucune mesure sur la machine (`hardware_tested: false`).
 
 ## Ce que ce banc ne mesure pas
 
-- Instructions Unicorn, pas des cycles ColdFire : ni cache, ni attente SDRAM/SRAM, ni cout propre des instructions
-  EMAC, des divisions ou des branchements ; les notes 218 et 219 montrent qu'un compte d'instructions n'a pas predit la
-  charge mesuree. Ce n'est pas un pourcentage de CPU ni une part du budget de 90112 ticks du regulateur.
+- Instructions Unicorn, pas des cycles ColdFire : ni attente SDRAM/SRAM, ni cout propre des instructions EMAC, des
+  divisions ou des branchements ; le modele de cache compte des defauts, pas leur cout ; les notes 218 et 219
+  montrent qu'un compte d'instructions n'a pas predit la charge mesuree. Ce n'est pas un pourcentage de CPU ni une part du budget de 90112 ticks du regulateur.
 - Placement (note 26) : la SRAM `0x8000xxxx` repond en un cycle sans cache ; la DDR passe par 8 Ko de cache
-  d'instructions et 8 Ko de cache de donnees. Le banc compte les lignes de code touchees, pas les defauts de cache, et
-  ne voit rien des donnees.
+  d'instructions et 8 Ko de cache de donnees, modelises par `cache.py` avec les limites dites plus bas.
 - Seule la cible du `jsr 0x40059382` est executee : pas le reste de l'IRQ, le sequenceur, l'USB, l'interface. Les
-  peripheriques sont lus a 0, le DMA finit tout de suite, aucune autre interruption ne coupe le bloc.
+  peripheriques sont lus a 0 ; l'eDMA copie tout au START, sans duree ni contention ; aucune autre interruption ne
+  coupe le bloc.
 - Etat des FX de la 3.08 (modes par projet, delay, HALL, sidechain) : valeurs laissees par le demarrage, pas celles
   d'un projet charge ; le scenario (d) n'est pas fait. Un seul jeu de parametres, sans p-lock ni modulation.
 - Aucune ecoute ni mesure sur la machine (`hardware_tested: false`).

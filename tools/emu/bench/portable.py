@@ -157,7 +157,13 @@ class Booted:
             src, n = self.layout["loader"]
             regions.append((self.layout["run"], self.image[src - BASE:src - BASE + n]))
             regions += [(at, raw) for at, raw, _ in self.layout["spans"]]
-        skip = lambda u, pc, size, data: u.reg_write(C.UC_M68K_REG_PC, pc + 4)
+        self.boot_movec = []                     # movec sautes mais notes : (pc, code du registre, valeur ecrite)
+
+        def skip(u, pc, size, data):
+            w = struct.unpack(">H", bytes(u.mem_read(pc + 2, 2)))[0]
+            rn = (C.UC_M68K_REG_A0 if w & 0x8000 else C.UC_M68K_REG_D0) + ((w >> 12) & 7)
+            self.boot_movec.append((pc, w & 0xfff, u.reg_read(rn) & 0xffffffff))
+            u.reg_write(C.UC_M68K_REG_PC, pc + 4)
         hooks = [uc.hook_add(UC_HOOK_CODE, skip, begin=s, end=s) for s in _privileged_sites(regions)]
         uc.reg_write(C.UC_M68K_REG_SR, 0x2700)
         uc.reg_write(C.UC_M68K_REG_A7, 0x90010000)

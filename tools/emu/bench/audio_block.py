@@ -26,7 +26,16 @@ Scenarios :
   four     : KICK SNARE METAL CHORD sur les pistes 1-4, envois delay et reverb a 64, PUNCH, trig au bloc 0 ;
              pistes 5-6 (PERC, TONE) jamais declenchees ;
   retrig   : four, redeclenche toutes les 24 blocs (16 ms) alors que les notes sonnent encore ; --retrig-blocks.
+  delay    : KICK SNARE METAL, envoi delay 64 seul, temps 1792 (6000 echantillons a 120 BPM) ; chaque image rejouee
+             sans envoi, humide = difference ; premier bloc humide attendu vers 187,5 ; --delay-blocks.
   (d) FX par piste, HALL, sidechain de la 3.08 : pas de scenario, voir skipped dans le JSON et README.md.
+
+eDMA emule (edma.py) : le delay et la reverb d'origine deplacent leurs prises et leurs lignes par les canaux 30 et 42.
+Temps de delay lisse de l'OS d'origine (0x8000b980) pose a son point fixe, verifie par un appel natif de 0x4005802e.
+
+Modele de cache (cache.py, sauf --no-cache) : lignes de code executees et acces aux donnees, caches I et D de 8 Ko
+persistants d'un bloc a l'autre, bornes warm / perturb / flushed, configuration lue dans les images (CACR, ACR0..3) ;
+defauts par etape, au trig et en regime, cout estime pour plusieurs penalites, pires plages de code et de donnees.
 
 Pour chaque scenario : PCM des voix (0x80001858 au marqueur F) et sortie du mixeur (0x4a3ed080 + 256 * tampon)
 compares stock contre image ; une piste qui differe et dont la machine a un detour connu (voice_parity.DETOURS) est
@@ -56,7 +65,9 @@ ROOT = HERE.parents[2]
 import portable as P                        # noqa: E402
 import voice_parity as VP                   # noqa: E402
 import mcengine as E                        # noqa: E402
-from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_READ  # noqa: E402
+import cache as K                           # noqa: E402
+import edma                                 # noqa: E402
+from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE, UC_MEM_WRITE  # noqa: E402
 from unicorn import m68k_const as C         # noqa: E402
 
 IRQ = (0x40058c5e, 0x400594ee)               # interruption audio (rte) ; vecteur 0x400002fc
@@ -65,6 +76,7 @@ AUDIO_FN = 0x4005979e
 MARKERS = {0x4005979e: "S", 0x400597ba: "L", 0x400597cc: "S", 0x4005980a: "V", 0x40059824: "F", 0x40059858: "X",
            0x40059878: "R"}
 STAGES = ("V", "F", "X", "L", "S", "R")
+STAGE_INDEX = {s: i for i, s in enumerate(STAGES)}
 # jsr du corps de 0x4005979e : (adresse du jsr, etape, role)
 CALLS = ((0x400597a8, "S", "lissage des parametres"), (0x400597b4, "S", "velocite -> destination"),
          (0x400597c6, "L", "LFO"), (0x4005981e, "V", "boucle des voix"), (0x4005982a, "F", "volume par piste"),
@@ -83,7 +95,9 @@ FX_PREP = 0x4005802e                         # preparation des FX (pointeurs du 
 #                                              de l'enveloppe de V 0x401b72c8 ou du delay 0x401b7372 (une fois par bloc)
 MIXFX = (0x40056610, 0x40058474)             # du premier helper du mixeur a SMOOTH : etapes F et X, delay, reverb, FX_PREP
 EARLY_PREP = (0x401b72ce, bytes.fromhex("4aba001c6612"), bytes.fromhex("6012"))  # 3.08 : tst ; bne -> bra
-DMA_BUSY = 0xfc0453de                        # registre lu en boucle par le mixeur avant le delay
+DELAY_GLIDE = 0x8000b980                     # temps de delay lisse de l'OS d'origine (0x400581da..0x400581f6)
+TEMPO = 0x40149310                           # tempo en 1/120 de BPM (notes/38) : 14400 = 120 BPM
+PRE_MAIN = (0x40000542, 0x40000556)          # move.l/movec CACR et ACR0 entre la fin du demarrage et le main
 DELAY_SEND, REVERB_SEND, PAN = 40, 42, 44    # octets dans le bloc d'une piste (14 + 66 t) : mixeur 0x400568c4/f8
 LEVEL = 16384                                # niveau de piste 64 : la somme des six voix ne sature pas la sortie
 NAMES = ["KICK", "SNARE", "METAL", "PERC", "TONE", "CHORD"]
@@ -102,24 +116,62 @@ def region(pc):
 
 
 class Staged(P.Booted):
-    """Booted + attribution de chaque instruction a l'etape du dernier marqueur franchi."""
+    """Booted + attribution de chaque instruction a l'etape du dernier marqueur franchi, eDMA emule (edma.py) et,
+    si cache est donne, trace des lignes de code et des acces aux donnees pour le modele de cache (cache.py)."""
     stage = None
     prep_ret = None
+    trace = None
+    cache_tag = None
 
-    def __init__(self, path, label, patches=()):
+    def __init__(self, path, label, patches=(), cache=None):
         super().__init__(path, label, patches)
         self.voices = None
         self.uc.hook_add(UC_HOOK_CODE, self._snap, begin=0x40059824, end=0x40059824)
-        # Le mixeur attend la fin du DMA (0x4005697e : bit 4 de 0xfc0453de, ecrit par le code qui lance le transfert) :
-        # transfert termine immediatement, comme tools/emu/measure_playback_stages.py.
-        self.uc.hook_add(UC_HOOK_MEM_READ, self._dma_done, begin=DMA_BUSY, end=DMA_BUSY + 1)
+        # Le mixeur attend la fin du DMA (0x4005697e) : l'eDMA emule copie tout au START et le CSR se relit a 0.
+        self.dma = edma.EDMA(self.uc)
+        self.cache = None
+        if cache:
+            regs = {"ACR0": 0, "ACR1": 0, "ACR2": 0, "ACR3": 0}   # le bootloader efface ACR0/ACR1 (section 2, 0x4d2)
+            for pc, code, value in self.boot_movec:
+                regs[K.CREG.get(code, hex(code))] = value
+            post = K.post_boot_movec(self.uc, *PRE_MAIN)
+            for pc, reg, value in post:
+                regs[reg] = value
+            self.cache_regs = regs
+            self.cache_evidence = dict(boot=[(hex(pc), K.CREG.get(c, hex(c)), hex(v)) for pc, c, v in self.boot_movec],
+                                       before_main=[(hex(pc), r, hex(v)) for pc, r, v in post])
+            cfg = K.Config(regs)
+            self.cache = {b: K.Model(cfg, b, cache["policy"], cache["perturb"]) for b in cache["bounds"]}
+            self.cache_cfg = cfg
+            self.misses = {b: {} for b in cache["bounds"]}     # defauts des blocs de regime, pour les pires plages
+            self.entries = set()                                # cibles de jsr/bsr/jmp vues : entrees de fonctions
+            self.ops = {}
+            self.si, self.iline, self.prev, self.next_pc = 5, -1, 0, 0
+            self.uc.hook_add(UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, self._mem)
+            ea = self.emac._ea                                  # MAC avec chargement : lu par Python, pas par Unicorn
 
-    @staticmethod
-    def _dma_done(uc, access, addr, size, value, ud):
-        uc.mem_write(addr, bytes(size))
+            def traced_ea(spec):
+                ad, post_fn = ea(spec)
+                self._data(ad, 4, K.KIND_R)
+                return ad, post_fn
+            self.emac._ea = traced_ea
 
     def _snap(self, uc, pc, size, ud):
         self.voices = bytes(uc.mem_read(E.TRACK_BASE, 6 * 0x80))
+
+    def _data(self, addr, size, kind):
+        t = self.trace
+        if t is not None:
+            line = addr >> 4
+            tag = self.si << 2 | kind
+            t.append(line << 5 | tag)
+            end = (addr + size - 1) >> 4
+            if end != line:
+                t.append(end << 5 | tag)
+
+    def _mem(self, uc, access, addr, size, value, ud):
+        if self.trace is not None:
+            self._data(addr, size, K.KIND_W if access == UC_MEM_WRITE else K.KIND_R)
 
     def _step(self, uc, pc, size, ud):
         st = self.stage
@@ -139,6 +191,24 @@ class Staged(P.Booted):
             a["lines"].add(line)
             if (pc + size - 1) >> 4 != line:
                 a["lines"].add(line + 1)
+        t = self.trace
+        if t is not None:
+            self.si = STAGE_INDEX[st] if st is not None else 5
+            if pc != self.next_pc:                              # saut : entree de fonction si jsr/bsr/jmp
+                op = self.ops.get(self.prev)
+                if op is None:
+                    op = self.ops[self.prev] = struct.unpack(">H", bytes(uc.mem_read(self.prev, 2)))[0]
+                if op & 0xff80 == 0x4e80 or op >> 8 == 0x61:
+                    self.entries.add(pc)
+            self.prev, self.next_pc = pc, pc + size
+            line = pc >> 4
+            tag = self.si << 2
+            if line != self.iline:
+                t.append(line << 5 | tag)
+            end = (pc + size - 1) >> 4
+            if end != line:
+                t.append(end << 5 | tag)
+            self.iline = end
         P.Booted._step(self, uc, pc, size, ud)
 
     def target(self, site):
@@ -159,10 +229,18 @@ class Staged(P.Booted):
             self.emac.put_physical(i, 0)
         self.voices = None
         self.stage = "R"
+        if self.cache:
+            self.trace, self.iline, self.next_pc = [], -1, 0
         try:
             self.uc.emu_start(self.target(IRQ_CALL), P.STOP, count=40_000_000)
         finally:
             self.stage = None
+            trace, self.trace = self.trace, None
+        self.cache_rows = None
+        if self.cache:
+            steady = self.cache_tag == "steady"
+            self.cache_rows = {b: m.run(trace, len(STAGES), self.misses[b] if steady else None)
+                               for b, m in self.cache.items()}
         pc = self.uc.reg_read(C.UC_M68K_REG_PC)
         assert pc == P.STOP, (self.label, hex(pc))
         assert self.voices is not None, (self.label, "marqueur F jamais atteint")
@@ -201,7 +279,8 @@ def raw_params(spec):
         struct.pack_into(">H", raw, p + 56, 16384)                       # auteur
         struct.pack_into(">I", raw, 476 + 4 * t, 0)
         struct.pack_into(">I", raw, 500 + 4 * t, 16384)
-    struct.pack_into(">4H", raw, 428, 11000, 0, 10752, 16384)             # delay +428, reverb +432 (auteur)
+    # delay +428 (11000 par defaut, auteur), reverb +432
+    struct.pack_into(">4H", raw, 428, spec.get("delay_time", 11000), 0, 10752, 16384)
     return bytes(raw)
 
 
@@ -212,6 +291,10 @@ SCENARIOS = {
                  what="KICK SNARE METAL CHORD pistes 1-4, envois delay 64 et reverb 64, PUNCH, Decay 110, trig bloc 0"),
     "retrig": dict(machines=[0, 1, 2, 5, 3, 4], tracks=[0, 1, 2, 3], sends=(64, 64), retrig=24,
                    what="four, redeclenche toutes les 24 blocs (16 ms) alors que les notes sonnent encore"),
+    # Echo du delay : pas de CHORD (ECO de la 3.08), envoi delay seul, temps 1792 = 1/16 de note a 120 BPM
+    # (6000 echantillons, 187,5 blocs), mot params+430 a 0 comme ailleurs ; compare a la meme piste sans envoi (sec).
+    "delay": dict(machines=[0, 1, 2, 5, 3, 4], tracks=[0, 1, 2], sends=(64, 0), retrig=0, delay_time=1792,
+                  what="KICK SNARE METAL, envoi delay 64 seul, temps 1792 (1/16 a 120 BPM), trig au bloc 0"),
 }
 
 
@@ -231,6 +314,20 @@ def setup(b, spec, warm_smooth, warm_blocks):
     got = np.frombuffer(bytes(b.uc.mem_read(SMOOTHED, 476)), dtype=">i2").astype(int)
     want = np.frombuffer(raw[:476], dtype=">i2").astype(int)
     b.smooth_error = int(np.max(np.abs(got - want)))
+    # Temps de delay de l'OS d'origine : 0x4005802e calcule la cible t = ((p + 256) * 48000 >> 10) * 900 / tempo
+    # (bornee a 384000 echantillons) puis la lisse dans DELAY_GLIDE (x <- (255 (x >> 1) + 32 (t >> 1)) >> 7), qui
+    # vaut 0 apres un demarrage a froid : sans rien faire, le delay part d'un temps nul et glisse pendant des
+    # centaines de blocs. Sur la machine qui tourne, il est arrive a son point fixe 64 (t >> 1) ; on l'y pose, puis un appel natif
+    # de 0x4005802e doit le laisser inchange. La 3.08 rappelle le meme 0x4005802e ; son delay 0x46947038 prend t sans
+    # lissage au premier bloc.
+    p = struct.unpack_from(">h", raw, 428)[0]
+    tempo = b.u32(TEMPO)
+    target = min(((p + 256) * 48000 >> 10) * 900 // tempo, 384000)
+    fixed = 64 * (target >> 1)
+    b.uc.mem_write(DELAY_GLIDE, struct.pack(">I", fixed))
+    b.call(FX_PREP, SMOOTHED)
+    b.glide = dict(param=p, tempo=tempo, bpm=tempo / 120, target_samples=target, target_blocks=round(target / 32, 1),
+                   seconds=round(target / 48000, 4), preset=fixed, after_native_call=b.u32(DELAY_GLIDE))
     for k in range(warm_blocks):
         b.audio_block(ctx_for(0, k))
     assert not b.unmapped, (b.label, [(hex(a), hex(c)) for a, c in b.unmapped[:4]])
@@ -247,18 +344,27 @@ def trig_blocks(spec, blocks):
     return [0]
 
 
-def run(path, label, spec, blocks, warm, patches=()):
-    b = Staged(path, label, patches)
+def steady_blocks(trigs, blocks):
+    tset = set(trigs)
+    return [k for k in range(blocks) if k not in tset and k - 1 not in tset]
+
+
+def run(path, label, spec, blocks, warm, patches=(), cache=None):
+    b = Staged(path, label, patches, cache)
     setup(b, spec, *warm)
     mask = sum(1 << t for t in spec["tracks"])
     trigs = set(trig_blocks(spec, blocks))
-    rows, pcm, mix = [], [], []
+    steady = set(steady_blocks(trigs, blocks))
+    rows, pcm, mix, crows = [], [], [], []
     for k in range(blocks):
+        b.cache_tag = "steady" if k in steady else "trig" if k in trigs else "other"
         st, v, m = b.audio_block(ctx_for(mask if k in trigs else 0, k))
         rows.append(st)
         pcm.append(v)
         mix.append(m)
+        crows.append(b.cache_rows)
     assert not b.unmapped, (label, [(hex(a), hex(c)) for a, c in b.unmapped[:4]])
+    b.crows = crows
     return b, rows, np.stack(pcm), np.stack(mix)
 
 
@@ -334,11 +440,201 @@ def reference_voice_only(stock_path, spec, blocks, warm_blocks):
     return np.stack(outs), counts
 
 
+# --- modele de cache ---
+def cache_summary(crows, trigs, blocks, rows, penalties):
+    """Par borne et par etape : moyennes au(x) bloc(s) de trig et en regime de chaque compteur de cache.py, plus le
+    cout estime (instructions + penalite x lignes + penalite/2 x acces isoles) pour chaque penalite."""
+    steady = steady_blocks(trigs, blocks)
+    out = {}
+    for bound in crows[0]:
+        per = {}
+        for si, s in enumerate(STAGES + ("all",)):
+            def val(k, c):
+                return sum(st[c] for st in crows[k][bound]) if s == "all" else crows[k][bound][si][c]
+            d = {}
+            for when, ks in (("trig", trigs), ("steady", steady)):
+                m = {c: round(float(np.mean([val(k, c) for k in ks])), 1) for c in K.COUNTERS}
+                n = float(np.mean([rows[k][s]["n"] for k in ks]))
+                m["d_miss"] = round(m["d_read_miss"] + m["d_write_miss"], 1)
+                m["line_transfers"] = round(K.line_transfers(m), 1)
+                m["single_transfers"] = round(K.single_transfers(m), 1)
+                m["estimate"] = {str(pn): round(K.estimate(n, m, pn)) for pn in penalties}
+                d[when] = m
+            per[s] = d
+        out[bound] = per
+    return out
+
+
+def region_name(b, addr):
+    top = addr >> 24
+    if top == 0x80:
+        return "SRAM interne"
+    if 0x48 <= top <= 0x4f:
+        return "SDRAM, vue sans cache"
+    end = P.BASE + len(b.image)
+    if P.BASE <= addr < P.SMCLEAN:
+        return "OS 1.13 (adresse d'origine)"
+    if P.SMCLEAN <= addr < end:
+        return "fin de l'image (ajout SMCLEAN1)"
+    if 0x466f0000 <= addr < 0x46a00000:
+        return "modules de l'image 0x466f0000..0x46a00000"
+    if 0x43000000 <= addr < 0x466f0000:
+        return "SDRAM 0x43000000..0x466f0000 (charge utile, tampons)"
+    if 0x40 <= top <= 0x47:
+        return "SDRAM, donnees/BSS de l'OS" if addr < 0x43000000 else "SDRAM (autre)"
+    return "autre"
+
+
+def offenders(b, bound, steady_count, top=10):
+    if bound not in b.misses:
+        return None
+    misses = {(k, ln, STAGES[st]): n for (k, ln, st), n in b.misses[bound].items()}
+    rn = lambda addr: region_name(b, addr)
+    return dict(code=K.code_ranges(misses, b.entries, steady_count, rn, top),
+                data=K.data_ranges(misses, steady_count, rn, top))
+
+
+SYNTH = 0x47e00000                           # code et tampons synthetiques des controles (hors de toute zone utilisee)
+
+
+def cache_sanity(path, opts):
+    """Controles du modele par du vrai code execute : code de 4 Ko sans defaut une fois chaud, 16 Ko qui chasse tout ;
+    memes tailles en donnees ; 5 lignes du meme ensemble (pas de 2 Ko) qui se chassent dans 4 voies, 4 qui tiennent."""
+    b = Staged(path, "controle-cache", cache=dict(opts, bounds=("warm",)))
+    m = b.cache["warm"]
+    res = {}
+
+    def traced(fn):
+        b.trace, b.iline, b.next_pc = [], -1, 0
+        b.call(fn)
+        t, b.trace = b.trace, None
+        r = m.run(t, len(STAGES))
+        return {c: sum(st[c] for st in r) for c in K.COUNTERS}
+
+    def nops(at, size):                       # size octets de nop, rts compris
+        b.uc.mem_write(at, b"\x4e\x71" * (size // 2 - 1) + b"\x4e\x75")
+        return at
+
+    def reads(at, addrs, rounds):             # move.l #rounds,d0 ; boucle : move.l (abs).l,d1 ... ; subq ; bne.w ; rts
+        code = bytearray(struct.pack(">HI", 0x203c, rounds))
+        loop = len(code)
+        for ad in addrs:
+            code += struct.pack(">HI", 0x2239, ad)
+        code += struct.pack(">H", 0x5380)
+        code += struct.pack(">Hh", 0x6600, loop - (len(code) + 2))
+        code += b"\x4e\x75"
+        b.uc.mem_write(at, bytes(code))
+        return at
+
+    buf = SYNTH + 0x100000
+    cases = (("code 4 Ko", nops(SYNTH, 4096), "i_miss", 1, lambda f, s2: f >= 256 and s2 == 0),
+             ("code 16 Ko", nops(SYNTH + 0x10000, 16384), "i_miss", 1, lambda f, s2: s2 >= 1024),
+             ("donnees 4 Ko", reads(SYNTH + 0x20000, [buf + 16 * i for i in range(256)], 1), "d_read_miss", 1,
+              lambda f, s2: f == 256 and s2 == 0),
+             ("donnees 16 Ko", reads(SYNTH + 0x30000, [buf + 0x10000 + 16 * i for i in range(1024)], 1),
+              "d_read_miss", 1, lambda f, s2: f == 1024 and s2 == 1024),
+             ("5 lignes du meme ensemble x 10", reads(SYNTH + 0x40000, [buf + 0x20000 + 2048 * i for i in range(5)],
+                                                      10), "d_read_miss", 0, lambda f, s2: f == 50),
+             ("4 lignes du meme ensemble x 10", reads(SYNTH + 0x41000, [buf + 0x30000 + 2048 * i for i in range(4)],
+                                                      10), "d_read_miss", 0, lambda f, s2: f == 4))
+    for name, fn, key, twice, want in cases:
+        first = traced(fn)[key]
+        second = traced(fn)[key] if twice else None
+        res[name] = dict(first=first, second=second)
+        check(want(first, second), f"cache ({opts['policy']}) : {name} : {first} defauts"
+              + (f", puis {second} au second passage" if twice else ""))
+    return res
+
+
+def cache_configuration(a, stock, img):
+    """Registres de cache des deux images (executes au demarrage puis avant le main), inventaire statique des movec,
+    bootloader, decodage ; verifie que les deux images finissent avec la meme configuration."""
+    out = {}
+    for label, b, path in (("stock", stock, a.stock), ("image", img, a.image)):
+        regions = [(P.BASE, b.image)]
+        if b.layout:
+            src, n = b.layout["loader"]
+            regions.append((b.layout["run"], b.image[src - P.BASE:src - P.BASE + n]))
+            regions += [(at, raw) for at, raw, _ in b.layout["spans"]]
+        sites = [(hex(at), reg, hex(v) if v is not None else None) for at, reg, v in K.movec_sites(regions)
+                 if reg in ("CACR", "ACR0", "ACR1", "ACR2", "ACR3", "RAMBAR0", "RAMBAR1")]
+        out[label] = dict(final=dict((k, hex(v)) for k, v in b.cache_regs.items()), executed=b.cache_evidence,
+                          static_sites=sites,
+                          bootloader=[(hex(o), r, hex(v) if v is not None else None)
+                                      for o, r, v in K.bootloader_movec(path)],
+                          cacr=K.decode_cacr(b.cache_regs["CACR"]),
+                          acr={k: K.decode_acr(b.cache_regs[k]) for k in ("ACR0", "ACR1", "ACR2", "ACR3")},
+                          data_classes=b.cache_cfg.summary())
+    same = out["stock"]["final"] == out["image"]["final"]
+    check(same, f"configuration de cache identique dans les deux images : {out['stock']['final']}")
+    c = out["stock"]["cacr"]
+    print(f"  CACR {c['value']} : {' '.join(c['set'])} ; donnees hors ACR : {c['data_default']} ; instructions hors "
+          f"ACR : {c['instruction_default']} ; bits non decodes {c['undecoded_bits']}", flush=True)
+    for k, v in out["stock"]["acr"].items():
+        if v["enabled"]:
+            print(f"  {k} {v['value']} : {v['range'][0]}..{v['range'][1]} {v['mode']}", flush=True)
+    extra = [x for x in out["image"]["static_sites"] if x not in out["stock"]["static_sites"]]
+    print(f"  movec propres a l'image (inventaire statique) : {extra}", flush=True)
+    return out
+
+
+def print_cache_table(sc, ic, bound, penalties):
+    s, i = sc[bound], ic[bound]
+    print(f"  cache [{bound}] etape | I-defauts regime (trig) stock/3.08 | D-defauts lect+ecr regime (trig) | "
+          f"reecritures | sans cache | donnees SRAM", flush=True)
+    for st in STAGES + ("all",):
+        a, b = s[st], i[st]
+        print(f"    {st if st != 'R' else 'R*':5s} | {a['steady']['i_miss']:6.0f}/{b['steady']['i_miss']:6.0f} "
+              f"({a['trig']['i_miss']:.0f}/{b['trig']['i_miss']:.0f}) | {a['steady']['d_miss']:5.0f}/"
+              f"{b['steady']['d_miss']:5.0f} ({a['trig']['d_miss']:.0f}/{b['trig']['d_miss']:.0f}) | "
+              f"{a['steady']['d_wb']:4.0f}/{b['steady']['d_wb']:4.0f} | {a['steady']['d_uncached']:3.0f}/"
+              f"{b['steady']['d_uncached']:3.0f} | {a['steady']['d_sram']:6.0f}/{b['steady']['d_sram']:6.0f}",
+              flush=True)
+    est = " ; ".join(f"P={pn} : {s['all']['steady']['estimate'][str(pn)]}/{i['all']['steady']['estimate'][str(pn)]} "
+                     f"({pct(i['all']['steady']['estimate'][str(pn)], s['all']['steady']['estimate'][str(pn)])})"
+                     for pn in penalties)
+    print(f"    estimation en regime (pas des cycles) stock/3.08 : {est}", flush=True)
+
+
+def delay_check(a, stock_path, image_path):
+    """Echo du delay : chaque image jouee avec l'envoi delay et sans (sec) ; humide = difference des sorties mixees."""
+    spec = SCENARIOS["delay"]
+    blocks = a.delay_blocks
+    warm = (a.warm_smooth, a.warm_blocks)
+    print(f"\n== delay : {spec['what']}", flush=True)
+    wet, info = {}, {}
+    for label, path in (("stock", stock_path), ("image", image_path)):
+        b, _, _, m_wet = run(path, label, spec, blocks, warm)
+        _, _, _, m_dry = run(path, label + "-sec", dict(spec, sends=(0, 0)), blocks, warm)
+        w = m_wet - m_dry
+        peaks = np.max(np.abs(w), axis=1)
+        first = next((k for k in range(blocks) if peaks[k]), None)
+        wet[label] = w
+        info[label] = dict(glide=b.glide, first_wet_block=first, wet_peak=int(peaks.max()),
+                           dry_peak=int(np.max(np.abs(m_dry))), dma_starts=b.dma.starts, dma_bytes=b.dma.bytes)
+    expected = info["stock"]["glide"]["target_samples"] / 32
+    for label in ("stock", "image"):
+        f = info[label]["first_wet_block"]
+        check(f is not None and abs(f - expected) <= 2,
+              f"delay {label} : premier bloc humide {f} (attendu vers {expected:.1f} : "
+              f"{info[label]['glide']['target_samples']} echantillons), crete humide {info[label]['wet_peak']}")
+    ws, wi = wet["stock"].ravel().astype(float), wet["image"].ravel().astype(float)
+    corr = float(np.corrcoef(ws, wi)[0, 1]) if ws.any() and wi.any() else None
+    diff = int(np.max(np.abs(wet["stock"] - wet["image"])))
+    info["comparison"] = dict(expected_block=round(expected, 1), wet_max_difference=diff,
+                              wet_correlation=round(corr, 4) if corr is not None else None,
+                              wet_energy_ratio_image_over_stock=round(float((wi ** 2).sum() / (ws ** 2).sum()), 4)
+                              if ws.any() else None)
+    print(f"  humide stock/3.08 : ecart max {diff}, correlation {info['comparison']['wet_correlation']}, "
+          f"energie 3.08/stock {info['comparison']['wet_energy_ratio_image_over_stock']}", flush=True)
+    return dict(what=spec["what"], blocks=blocks, **info)
+
+
 def scenario(name, spec, a, stock_path, image_path):
     print(f"\n== {name} : {spec['what']}", flush=True)
     warm = (a.warm_smooth, a.warm_blocks)
-    sb, s_rows, s_pcm, s_mix = run(stock_path, "stock", spec, a.blocks_of(name), warm)
-    ib, i_rows, i_pcm, i_mix = run(image_path, "image", spec, a.blocks_of(name), warm)
+    sb, s_rows, s_pcm, s_mix = run(stock_path, "stock", spec, a.blocks_of(name), warm, cache=a.cache)
+    ib, i_rows, i_pcm, i_mix = run(image_path, "image", spec, a.blocks_of(name), warm, cache=a.cache)
     blocks = a.blocks_of(name)
     trigs = trig_blocks(spec, blocks)
     check(sb.smooth_error == 0 and ib.smooth_error == 0,
@@ -346,7 +642,13 @@ def scenario(name, spec, a, stock_path, image_path):
           f"image {ib.smooth_error})")
     res = dict(what=spec["what"], machines=[NAMES[m] for m in spec["machines"]], tracks=[t + 1 for t in spec["tracks"]],
                sends_delay_reverb=list(spec["sends"]), blocks=blocks, trig_blocks=trigs,
-               smoothing_error=dict(stock=sb.smooth_error, image=ib.smooth_error))
+               smoothing_error=dict(stock=sb.smooth_error, image=ib.smooth_error),
+               delay_time=dict(stock=sb.glide, image=ib.glide),
+               dma=dict(stock=dict(starts=sb.dma.starts, bytes=sb.dma.bytes),
+                        image=dict(starts=ib.dma.starts, bytes=ib.dma.bytes)))
+    check(sb.glide["after_native_call"] == sb.glide["preset"] and ib.glide["after_native_call"] == ib.glide["preset"],
+          f"temps de delay lisse 0x8000b980 au point fixe {sb.glide['preset']} ({sb.glide['target_samples']} "
+          f"echantillons a {sb.glide['bpm']:.0f} BPM) : inchange apres 0x4005802e natif")
 
     # PCM des voix et sortie du mixeur
     vdiff = np.max(np.abs(s_pcm - i_pcm), axis=2)                 # blocs x pistes
@@ -425,6 +727,26 @@ def scenario(name, spec, a, stock_path, image_path):
                                  voice_max_difference=[int(x) for x in vdiff[k]], mix_max_difference=int(mdiff[k]))
                             for k in range(blocks)]
     print_table(s_sum, i_sum)
+    if a.cache:
+        sc = cache_summary(sb.crows, trigs, blocks, s_rows, a.penalties)
+        ic = cache_summary(ib.crows, trigs, blocks, i_rows, a.penalties)
+        res["cache"] = dict(stock=sc, image=ic)
+        n_steady = len(steady_blocks(trigs, blocks))
+        res["cache_offenders"] = {who: {bound: offenders(bb, bound, n_steady) for bound in ("warm", "flushed")
+                                        if bound in a.cache["bounds"]} for who, bb in (("image", ib), ("stock", sb))}
+        for bound in a.cache["bounds"]:
+            print_cache_table(sc, ic, bound, a.penalties)
+        top = res["cache_offenders"]["image"].get("warm")
+        if top:
+            print("  3.08, pires plages de code (defauts I par bloc de regime, borne warm) :", flush=True)
+            for r in top["code"]:
+                print(f"    {r['range'][0]}..{r['range'][1]} ({r['bytes']} o, entree {r['entry']}) "
+                      f"{r['misses_per_block']:6.1f} {r['stages']} {r['region']}", flush=True)
+            print("  3.08, pires plages de donnees (defauts D par bloc de regime, borne warm) :", flush=True)
+            for r in top["data"]:
+                print(f"    {r['range'][0]}..{r['range'][1]} ({r['bytes']} o) {r['misses_per_block']:6.1f} "
+                      f"(lect {r['read_misses_per_block']}, ecr {r['write_misses_per_block']}) {r['stages']} "
+                      f"{r['region']}", flush=True)
     return res
 
 
@@ -451,19 +773,30 @@ def main():
     ap.add_argument("--image", type=pathlib.Path, required=True, help="image a mesurer (.syx Supermodel)")
     ap.add_argument("--stock", type=pathlib.Path, required=True, help="model-cycles_OS1.13.syx officiel")
     ap.add_argument("--output", type=pathlib.Path, required=True, help="resultat JSON")
-    ap.add_argument("--scenarios", default="six,four,retrig", help="liste parmi " + ",".join(SCENARIOS))
+    ap.add_argument("--scenarios", default="six,four,retrig,delay", help="liste parmi " + ",".join(SCENARIOS))
     ap.add_argument("--blocks", type=int, default=40, help="blocs par scenario a un seul trig")
     ap.add_argument("--retrig-blocks", type=int, default=96, help="blocs du scenario retrig")
     ap.add_argument("--warm-smooth", type=int, default=800, help="appels de 0x40058474 avant la mesure")
     ap.add_argument("--warm-blocks", type=int, default=4, help="blocs complets sans trig avant la mesure")
     ap.add_argument("--no-reference", action="store_true", help="sauter le controle contre la boucle seule")
+    ap.add_argument("--delay-blocks", type=int, default=240, help="blocs du scenario delay")
+    ap.add_argument("--no-cache", action="store_true", help="sans modele de cache (plus rapide)")
+    ap.add_argument("--cache-policy", choices=("rr", "lru"), default="rr",
+                    help="remplacement : pseudo round-robin par ensemble (defaut) ou LRU")
+    ap.add_argument("--cache-perturb", type=int, default=256,
+                    help="borne perturb : lignes etrangeres chargees dans chaque cache avant chaque bloc")
+    ap.add_argument("--penalties", default="20,40,80", help="penalites (cycles par ligne de 16 o) du cout estime")
     a = ap.parse_args()
     a.blocks_of = lambda n: a.retrig_blocks if SCENARIOS[n]["retrig"] else a.blocks
+    a.penalties = [int(x) for x in a.penalties.split(",")]
+    a.cache = None if a.no_cache else dict(policy=a.cache_policy, perturb=a.cache_perturb,
+                                           bounds=("warm", "perturb", "flushed"))
     t0 = time.time()
     device = json.loads((ROOT / "tweaks/model-cycles_OS1.13/device.json").read_text(encoding="utf-8"))
 
     print("Demarrage a froid natif des deux images", flush=True)
-    stock, img = Staged(a.stock, "stock"), Staged(a.image, "image")
+    stock, img = Staged(a.stock, "stock", cache=a.cache or dict(policy="rr", perturb=0, bounds=())), \
+        Staged(a.image, "image", cache=a.cache or dict(policy="rr", perturb=0, bounds=()))
     check(stock.main_os_sha256 == device["section_sha256"], f"OS d'origine : section 3 {stock.main_os_sha256[:12]}… = device.json")
     if FAIL:
         sys.exit("refus : ce n'est pas le MAIN OS 1.13 officiel")
@@ -479,11 +812,16 @@ def main():
     print(f"  IRQ 0x40059382 -> stock {irq_target['stock']}, image {irq_target['image']}", flush=True)
     for c in calls:
         print(f"  {c['site']} {c['stage']} {c['role']:40s} stock {c['stock']}  image {c['image']}", flush=True)
+    cache_config = cache_configuration(a, stock, img)
     del stock, img
+    sanity = cache_sanity(a.stock, a.cache) if a.cache else None
 
     results = {}
     for name in a.scenarios.split(","):
-        results[name] = scenario(name, SCENARIOS[name], a, a.stock, a.image)
+        if name == "delay":
+            results[name] = delay_check(a, a.stock, a.image)
+        else:
+            results[name] = scenario(name, SCENARIOS[name], a, a.stock, a.image)
 
     result = dict(
         bench="tools/emu/bench/audio_block.py",
@@ -496,7 +834,8 @@ def main():
                 "R*": "entree de la cible du jsr 0x40059382 .. 0x4005979e, puis 0x40059878 .. retour"},
         irq=dict(handler=hex(IRQ[0]), rte=hex(IRQ[1]), call_site=hex(IRQ_CALL), call_target=irq_target),
         audio_function_calls=calls,
-        stubs=dict(peripherals="lus a 0 (minuteurs DMA 0xfc07000c, attente DMA 0xfc0453de)", sr=hex(0x2700),
+        stubs=dict(peripherals="lus a 0 (minuteurs DMA 0xfc07000c), sauf l'eDMA : transferts lances par START "
+                               "executes aussitot, scatter/gather compris (edma.py), CSR relu a 0", sr=hex(0x2700),
                    movec="sautes au demarrage", page0="projetee",
                    ctx="RAW 0x800015a0, masques trig/LFO/evenement = trig, release 0, SND_KILL 0, arret 0, tampon k&1",
                    levels="0x40fe4cd0/0x40fe4c90 = 127 (pistes jouees), 0 sinon ; velocite 0x40fe4cdc = 127<<8",
@@ -505,7 +844,10 @@ def main():
                    settings="0x400449ce (defauts des reglages globaux de l'OS, sortie principale comprise)",
                    macsr="0x20 et accumulateurs a 0 avant chaque bloc et chaque appel de lissage (comme l'IRQ "
                          "0x40058ca0 ; le LFO 0x400918b0 bloque sinon)",
-                   dma="0xfc0453de lu a 0 : transfert termine immediatement",
+                   dma="eDMA emule (edma.py) : lignes du delay et de la reverb d'origine copiees comme par le "
+                       "materiel, instantanement, sans passer par les caches",
+                   delay_glide="temps de delay lisse 0x8000b980 pose au point fixe de sa cible (sinon 0 apres un "
+                               "demarrage a froid, et le delay glisse depuis un temps nul)",
                    track_level=f"mot de niveau du mixeur = {LEVEL} (64) : la somme des voix ne sature pas",
                    warmup=dict(smoothing_calls=a.warm_smooth, full_blocks_without_trig=a.warm_blocks)),
         fx_prep=dict(address=hex(FX_PREP), note="le stock l'appelle du mixeur (etape X) ; la 3.08 l'appelle une fois "
@@ -514,6 +856,20 @@ def main():
                       "des modules, sans table de symboles dans le depot (BUILD.json ne donne que des drapeaux) ; "
                       "sidechain et HALL sont des crochets de build plus un etat d'interface, pas des parametres du "
                       "bloc RAW : on ne peut pas les allumer par la memoire sans deviner des adresses"},
+        cache=dict(config=cache_config, policy=a.cache["policy"] if a.cache else None,
+                   bounds=dict(warm="etat garde d'un bloc a l'autre (meilleur cas)",
+                               perturb=f"{a.cache_perturb} lignes etrangeres chargees dans chaque cache avant "
+                                       "chaque bloc",
+                               flushed="caches vides au debut de chaque bloc (pire cas ; les reecritures des lignes "
+                                       "sales du bloc precedent ne sont pas comptees)"),
+                   penalties=a.penalties,
+                   estimate="instructions + P x (defauts I + defauts D + reecritures) + P/2 x (acces sans cache + "
+                            "ecritures write-through) ; P en cycles par ligne de 16 octets, hypothese ; pas des cycles",
+                   sanity=sanity,
+                   not_modelled="pipeline, tampon d'ecriture (DESB), tampon de remplissage, prechargement du fetch, "
+                                "cache de branchements, contention du bus avec le DMA, pile reelle de l'IRQ (la pile "
+                                "du banc 0x9f00xxxx est comptee a part, d_bench), OS entre deux blocs")
+        if a.cache else None,
         inputs=dict(stock=a.stock.name, image=a.image.name),
         scenarios=results,
         failures=FAIL,
